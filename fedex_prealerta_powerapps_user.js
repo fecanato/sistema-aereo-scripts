@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.5
+// @version      13.7
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -35,6 +35,8 @@
   let lastAutoClickedCadastrarKey = '';
   let cadastrarReadySinceTs = 0;
   let saveHookInstalledDocs = new WeakSet();
+  let saveButtonLocked = false;
+  let saveLockReason = '';
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -1261,15 +1263,27 @@
       : (destStatus.typedOnly ? `${destStatus.typedOnly} (só digitado, não selecionado)` : '(vazio)');
     addCheck('DESTINO', expDest, destDisplay, destOk);
 
-    // 9. PESO REAL
+    // 9. PESO REAL (sempre número inteiro — bloqueia qualquer valor quebrado como 10,5 ou 5.7)
     const expPReal = String(p.pesoReal ?? '').replace(/[.,].*$/, '').trim();
-    const gotPReal = String(pesoRealEl ? pesoRealEl.value : '').replace(/[.,].*$/, '').trim();
-    addCheck('PESO REAL', expPReal, gotPReal || '(vazio)', gotPReal === expPReal);
+    const rawGotPReal = String(pesoRealEl ? pesoRealEl.value : '').trim();
+    const pRealHasDecimal = /[.,]/.test(rawGotPReal);
+    const pRealIsInt = /^\d+$/.test(rawGotPReal);
+    const pRealOk = pRealIsInt && rawGotPReal === expPReal;
+    const pRealDisplay = !rawGotPReal
+      ? '(vazio)'
+      : (pRealHasDecimal ? `${rawGotPReal} (número quebrado — precisa ser inteiro)` : rawGotPReal);
+    addCheck('PESO REAL', expPReal, pRealDisplay, pRealOk);
 
-    // 10. PESO TAXADO
+    // 10. PESO TAXADO (sempre número inteiro — bloqueia qualquer valor quebrado como 10,5 ou 5.7)
     const expPTax = String(p.pesoTaxado ?? '').replace(/[.,].*$/, '').trim();
-    const gotPTax = String(pesoTaxEl ? pesoTaxEl.value : '').replace(/[.,].*$/, '').trim();
-    addCheck('PESO TAXADO', expPTax, gotPTax || '(vazio)', gotPTax === expPTax);
+    const rawGotPTax = String(pesoTaxEl ? pesoTaxEl.value : '').trim();
+    const pTaxHasDecimal = /[.,]/.test(rawGotPTax);
+    const pTaxIsInt = /^\d+$/.test(rawGotPTax);
+    const pTaxOk = pTaxIsInt && rawGotPTax === expPTax;
+    const pTaxDisplay = !rawGotPTax
+      ? '(vazio)'
+      : (pTaxHasDecimal ? `${rawGotPTax} (número quebrado — precisa ser inteiro)` : rawGotPTax);
+    addCheck('PESO TAXADO', expPTax, pTaxDisplay, pTaxOk);
 
     // 11. VALOR TOTAL
     const expValStr = String(p.valorTotal ?? '').replace('.', ',').trim();
@@ -1309,7 +1323,9 @@
     if (!doc || !rawPayload || fillInProgress) return false;
     const p = sanitizePayloadIata(rawPayload);
     fillInProgress = true;
-    updateHudStatus('⏳ Preenchendo os 13 campos no Power Apps...', '#f59e0b');
+    installSalvarButtonHook(doc);
+    setSaveButtonLock(doc, true, 'Botão SALVAR bloqueado durante o preenchimento automático.');
+    updateHudStatus('⏳ Preenchendo os 13 campos... (SALVAR bloqueado)', '#f59e0b');
 
     try {
       const allClickable = Array.from(doc.querySelectorAll('button, [role="button"], div, span'));
@@ -1445,10 +1461,16 @@
       updateHudStatus('🔎 Auditando os 13 campos preenchidos...', '#38bdf8');
       await sleep(240);
       const auditRes = auditPowerAppsFormValues(doc, p, origBoxRectAudit, destBoxRectAudit);
+      if (auditRes.validated) {
+        setSaveButtonLock(doc, false);
+      } else {
+        setSaveButtonLock(doc, true, 'Botão SALVAR bloqueado: auditoria detectou divergência. Clique em Refazer Preenchimento.');
+      }
       updateHudAudit(auditRes);
       return true;
     } catch (err) {
-      updateHudStatus('⚠️ Erro parcial ao preencher: ' + (err.message || err), '#f59e0b');
+      setSaveButtonLock(doc, true, 'Botão SALVAR bloqueado devido a erro no preenchimento.');
+      updateHudStatus('⚠️ Erro parcial ao preencher: ' + (err.message || err), '#ef4444', true);
       return false;
     } finally {
       fillInProgress = false;
@@ -1469,16 +1491,87 @@
     }
   }
 
+  function findSalvarButtonElements(doc = document) {
+    if (!doc) return [];
+    const results = new Set();
+    const candidates = queryAllDeep(doc);
+    for (const el of candidates) {
+      if (!el || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') continue;
+      if (el.children && el.children.length > 3) continue;
+      const txt = normalizeText(el.textContent || '');
+      if (txt !== 'SALVAR') continue;
+      results.add(el);
+      const wrapper = el.closest ? el.closest('button, [role="button"], div[class*="button"], .appmagic-button, [data-control-name]') : null;
+      if (wrapper) results.add(wrapper);
+    }
+    return Array.from(results);
+  }
+
+  function applySaveButtonLockStyles(doc = document) {
+    const els = findSalvarButtonElements(doc);
+    for (const el of els) {
+      if (!el || !el.style) continue;
+      if (saveButtonLocked) {
+        el.style.setProperty('pointer-events', 'none', 'important');
+        el.style.setProperty('opacity', '0.38', 'important');
+        el.style.setProperty('filter', 'grayscale(0.85)', 'important');
+        el.style.setProperty('cursor', 'not-allowed', 'important');
+        if (el.setAttribute) {
+          el.setAttribute('aria-disabled', 'true');
+          el.setAttribute('data-fedex-save-locked', '1');
+        }
+        el.title = saveLockReason || 'Botão SALVAR bloqueado pelo Pré-Alerta';
+      } else if (el.getAttribute && el.getAttribute('data-fedex-save-locked') === '1') {
+        el.style.removeProperty('pointer-events');
+        el.style.removeProperty('opacity');
+        el.style.removeProperty('filter');
+        el.style.removeProperty('cursor');
+        el.removeAttribute('aria-disabled');
+        el.removeAttribute('data-fedex-save-locked');
+        el.title = '';
+      }
+    }
+  }
+
+  function setSaveButtonLock(doc = document, locked = false, reason = '') {
+    saveButtonLocked = Boolean(locked);
+    saveLockReason = locked ? String(reason || '') : '';
+    applySaveButtonLockStyles(doc);
+  }
+
+  function isTargetSalvarButton(target) {
+    if (!target) return false;
+    const btn = target.closest ? target.closest('button, [role="button"], div[class*="button"], .appmagic-button') : null;
+    const txt = normalizeText((btn || target).textContent || '');
+    return txt === 'SALVAR';
+  }
+
   function installSalvarButtonHook(doc = document) {
     if (!doc || saveHookInstalledDocs.has(doc)) return;
     saveHookInstalledDocs.add(doc);
+
+    const blockIfLocked = (ev) => {
+      if (!saveButtonLocked) return false;
+      if (isTargetSalvarButton(ev.target)) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        ev.stopPropagation();
+        return true;
+      }
+      return false;
+    };
+
+    doc.addEventListener('pointerdown', blockIfLocked, true);
+    doc.addEventListener('mousedown', blockIfLocked, true);
+    doc.addEventListener('touchstart', blockIfLocked, true);
+    doc.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') blockIfLocked(ev);
+    }, true);
+
     doc.addEventListener('click', (ev) => {
+      if (blockIfLocked(ev)) return;
       if (!currentPayload) return;
-      const target = ev.target;
-      if (!target) return;
-      const btn = target.closest('button, [role="button"], div[class*="button"], .appmagic-button');
-      const txt = normalizeText((btn || target).textContent || '');
-      if (txt === 'SALVAR') {
+      if (isTargetSalvarButton(ev.target)) {
         notifyPreAlertaConcluido(currentPayload);
       }
     }, true);
@@ -1508,7 +1601,7 @@
         tryAutoOpenCadastrarAndFill(data.payload, true);
       }
     } else if (data.type === 'FEDEX_PA_HUD_STATUS' && IS_TOP_WINDOW) {
-      updateHudStatus(data.msg, data.color);
+      updateHudStatus(data.msg, data.color, Boolean(data.showReloadBtn));
     } else if (data.type === 'FEDEX_PA_HUD_AUDIT' && IS_TOP_WINDOW && data.audit) {
       renderHudAuditInTop(data.audit);
     } else if (data.type === 'FEDEX_PA_SALVAR_CLICKED' && IS_TOP_WINDOW && data.payload) {
@@ -1533,7 +1626,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.5 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.7 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
@@ -1553,6 +1646,9 @@
         <button id="fedex-pa-btn-refill" style="width:100%;padding:7px 10px;border-radius:8px;border:none;background:#7c3aed;color:#fff;font-weight:700;font-size:11px;cursor:pointer;">
           ⚡ Preencher Campos
         </button>
+        <button id="fedex-pa-btn-reload-refill" style="display:none;width:100%;padding:8px 10px;border-radius:8px;border:1px solid #f87171;background:#dc2626;color:#fff;font-weight:800;font-size:11.5px;cursor:pointer;margin-top:6px;box-shadow:0 4px 12px rgba(220,38,38,0.35);">
+          🔄 Refazer Preenchimento
+        </button>
       </div>
     `;
 
@@ -1562,11 +1658,20 @@
       lastAutoClickedCadastrarKey = '';
       triggerFillEverywhere(currentPayload);
     });
+    document.getElementById('fedex-pa-btn-reload-refill')?.addEventListener('click', () => {
+      if (currentPayload) saveLocalPayload(currentPayload);
+      updateHudStatus('🔄 Atualizando página para refazer preenchimento...', '#f59e0b');
+      setTimeout(() => {
+        try { window.top.location.reload(); } catch (e) { window.location.reload(); }
+      }, 120);
+    });
   }
 
   function renderHudAuditInTop(auditRes) {
     const el = document.getElementById('fedex-pa-hud-status');
     const det = document.getElementById('fedex-pa-hud-audit-details');
+    const btnRefill = document.getElementById('fedex-pa-btn-refill');
+    const btnReload = document.getElementById('fedex-pa-btn-reload-refill');
     if (!el || !auditRes) return;
     if (auditRes.validated) {
       el.textContent = `✅ VALIDADO (${auditRes.passed}/${auditRes.total}) — Tudo conferido! Pode clicar em SALVAR.`;
@@ -1577,9 +1682,11 @@
         det.style.display = 'none';
         det.textContent = '';
       }
+      if (btnReload) btnReload.style.display = 'none';
+      if (btnRefill) btnRefill.style.display = 'block';
     } else {
       const nomes = (auditRes.failed || []).map(f => f.campo).join(', ');
-      el.textContent = `❌ NÃO VALIDADO (${auditRes.passed}/${auditRes.total}) — Revisar: ${nomes}`;
+      el.textContent = `❌ NÃO VALIDADO (${auditRes.passed}/${auditRes.total}) — SALVAR bloqueado! Revisar: ${nomes}`;
       el.style.color = '#fca5a5';
       el.style.background = '#450a0a';
       el.style.border = '1px solid #ef4444';
@@ -1592,6 +1699,8 @@
           det.appendChild(line);
         }
       }
+      if (btnReload) btnReload.style.display = 'block';
+      if (btnRefill) btnRefill.style.display = 'none';
     }
   }
 
@@ -1605,10 +1714,12 @@
     }
   }
 
-  function updateHudStatus(msg, colorHex) {
+  function updateHudStatus(msg, colorHex, showReloadBtn = false) {
     if (IS_TOP_WINDOW) {
       const el = document.getElementById('fedex-pa-hud-status');
       const det = document.getElementById('fedex-pa-hud-audit-details');
+      const btnRefill = document.getElementById('fedex-pa-btn-refill');
+      const btnReload = document.getElementById('fedex-pa-btn-reload-refill');
       if (el) {
         el.textContent = msg;
         el.style.color = colorHex || '#38bdf8';
@@ -1619,9 +1730,11 @@
         det.style.display = 'none';
         det.textContent = '';
       }
+      if (btnReload) btnReload.style.display = showReloadBtn ? 'block' : 'none';
+      if (btnRefill) btnRefill.style.display = showReloadBtn ? 'none' : 'block';
     } else {
       try {
-        window.top.postMessage({ type: 'FEDEX_PA_HUD_STATUS', msg, color: colorHex || '#38bdf8' }, '*');
+        window.top.postMessage({ type: 'FEDEX_PA_HUD_STATUS', msg, color: colorHex || '#38bdf8', showReloadBtn: Boolean(showReloadBtn) }, '*');
       } catch (e) {}
     }
   }
@@ -1647,6 +1760,7 @@
         const formDoc = findPowerAppsFormDocument();
         if (formDoc) {
           installSalvarButtonHook(formDoc);
+          if (saveButtonLocked) applySaveButtonLockStyles(formDoc);
           if (lastAutoFilledBlockKey !== bKey && !fillInProgress) {
             await fillPowerAppsFormInDoc(formDoc, p);
           }
