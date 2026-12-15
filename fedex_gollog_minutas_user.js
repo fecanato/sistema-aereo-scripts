@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FedEx Aéreo — Painel Inteligente GOLLOG (Copiloto Guiado)
 // @namespace    https://fedex.aereo.gestao.minutas
-// @version      2.11.0
+// @version      2.11.1
 // @description  Copiloto GOLLOG semiautomático: marca Categoria/DVS/Remessa sozinho, seleciona Retirada GOLLOG e Embalagem Saco automaticamente e fecha a aba após validação Gemini.
 // @author       Sistema Aéreo FedEx
 // @match        https://servicos.gollog.com.br/*
@@ -12,6 +12,8 @@
 // @grant        GM_addValueChangeListener
 // @grant        window.close
 // @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_gollog_minutas_user.js
+// @downloadURL  https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_gollog_minutas_user.js
 // ==/UserScript==
 
 (function () {
@@ -25,7 +27,7 @@
   // 1. PONTE NETLIFY (Gestão de Minutas -> Tampermonkey)
   // =========================================================================
   if (HOST.includes('netlify.app')) {
-    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v2.11.0 conectada!');
+    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v2.11.1 conectada!');
 
     let lastSyncedTs = 0;
 
@@ -1707,7 +1709,7 @@
 
     hud.innerHTML = `
       <div id="fedex-gol-header" style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:move;user-select:none;flex-shrink:0;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v2.11.0 • ${escHtml(titleDestino)}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v2.11.1 • ${escHtml(titleDestino)}</span>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           <button type="button" id="fedex-gol-min" title="Minimizar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">${isMinimized ? '+' : '—'}</button>
           <button type="button" id="fedex-gol-close" title="Fechar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">✕</button>

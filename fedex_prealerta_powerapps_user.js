@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FedEx Aéreo — Automação de Pré-Alerta (Power Apps)
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      12.1.0
+// @version      12.1.1
 // @description  Preenche automaticamente os 13 campos do Pré-Alerta no Microsoft Power Apps (seleção instantânea via teclado sem repetição em ORIGEM/DESTINO e calendário DATA).
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -15,6 +15,8 @@
 // @grant        GM_xmlhttpRequest
 // @connect      megozyczcjpqqozbdqrn.supabase.co
 // @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_prealerta_powerapps_user.js
+// @downloadURL  https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_prealerta_powerapps_user.js
 // ==/UserScript==
 
 (function () {
@@ -1052,7 +1054,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v12.0 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v12.1.1 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto-Preenchimento Minuta LATAM - Sistema Aéreo
 // @namespace    http://tampermonkey.net/
-// @version      8.2
+// @version      8.3
 // @description  Piloto Automático 100% LATAM: Auto-fill + Excel, 1ª Captura automática, Envio após Gemini, 2ª Captura automática da AWB e Fechamento da aba
 // @match        https://script.google.com/*
 // @match        https://*.googleusercontent.com/*
@@ -13,6 +13,8 @@
 // @grant        GM_addValueChangeListener
 // @grant        window.close
 // @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_latam_minutas_user.js
+// @downloadURL  https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_latam_minutas_user.js
 // ==/UserScript==
 
 (function() {
@@ -87,7 +89,7 @@
     // 1. SISTEMA NETLIFY - Escuta Capturas, Prepara Autofill e Excel
     // =====================================================================
     if (window.location.hostname.includes('netlify.app')) {
-        console.log('[Sistema Aéreo] 🟢 Ponte de Sincronização v8.2 conectada!');
+        console.log('[Sistema Aéreo] 🟢 Ponte de Sincronização v8.3 conectada!');
 
         // Intercepta window.open no próprio sistema para já gravar os dados de preenchimento antes mesmo de abrir a aba da LATAM
         try {
