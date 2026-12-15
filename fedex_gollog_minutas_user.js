@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Painel Inteligente GOLLOG
 // @namespace    https://fedex.aereo.gestao.minutas
-// @version      13.1
+// @version      13.2
 // @description  Copiloto GOLLOG semiautomático: marca Categoria/DVS/Remessa sozinho, seleciona Retirada GOLLOG e Embalagem Saco automaticamente e fecha a aba após validação Gemini.
 // @author       Sistema Aéreo FedEx
 // @match        https://servicos.gollog.com.br/*
@@ -27,7 +27,7 @@
   // 1. PONTE NETLIFY (Gestão de Minutas -> Tampermonkey)
   // =========================================================================
   if (HOST.includes('netlify.app')) {
-    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.1 conectada!');
+    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.2 conectada!');
 
     let lastSyncedTs = 0;
 
@@ -154,6 +154,7 @@
   let autoRemetenteUltimoTs = 0;
   let autoDestinatarioTentativas = 0;
   let autoDestinatarioUltimoTs = 0;
+  let autoTela4RolouFinalizar = false;
 
   function resetarContadoresAutoTela1(sig) {
     autoSigControl = sig || '';
@@ -175,6 +176,7 @@
     autoRemetenteUltimoTs = 0;
     autoDestinatarioTentativas = 0;
     autoDestinatarioUltimoTs = 0;
+    autoTela4RolouFinalizar = false;
   }
 
   function clicarCaixaLoja(labelPattern) {
@@ -317,26 +319,57 @@
     } catch (_) {}
   }
 
-  function rolarParaBotaoProximo() {
+  function rolarParaBotaoAcao(alvosTexto) {
     try {
       if (document.activeElement && typeof document.activeElement.blur === 'function') {
         document.activeElement.blur();
       }
       const btns = getPageElementsExcludingHud('button, a, [role="button"]');
-      const btnProx = btns.find((el) => {
+      const btn = btns.find((el) => {
         const t = norm(el.innerText || el.textContent || '');
-        return t === 'PROXIMO' || t === 'AVANCAR';
+        return alvosTexto.includes(t);
       });
-      if (btnProx) {
-        const rect = btnProx.getBoundingClientRect();
+      if (btn) {
+        const rect = btn.getBoundingClientRect();
         const alvoTop = window.scrollY + rect.bottom - window.innerHeight + 70;
         if (alvoTop > 0) {
           window.scrollTo({ top: alvoTop, behavior: 'smooth' });
         } else {
-          btnProx.scrollIntoView({ behavior: 'smooth', block: 'end' });
+          btn.scrollIntoView({ behavior: 'smooth', block: 'end' });
         }
+        return true;
       }
     } catch (_) {}
+    return false;
+  }
+
+  function rolarParaBotaoProximo() {
+    return rolarParaBotaoAcao(['PROXIMO', 'AVANCAR']);
+  }
+
+  function rolarParaBotaoFinalizar() {
+    return rolarParaBotaoAcao(['FINALIZAR', 'FINALIZAR PEDIDO']);
+  }
+
+  function garantirRolagemProximoSemVoltarFoco(etapaEsperada) {
+    rolarParaBotaoProximo();
+    // Protege contra o autofocus tardio do Angular da GOLLOG no campo NÚMERO que puxa a tela de volta para cima
+    [550, 1050].forEach((delay) => {
+      setTimeout(() => {
+        if (lastAutoStep !== etapaEsperada || activeTab !== etapaEsperada) return;
+        const ae = document.activeElement;
+        const focoEmInput = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA');
+        const btns = getPageElementsExcludingHud('button, a, [role="button"]');
+        const btnProx = btns.find((el) => {
+          const t = norm(el.innerText || el.textContent || '');
+          return t === 'PROXIMO' || t === 'AVANCAR';
+        });
+        const foraDaTela = btnProx && btnProx.getBoundingClientRect().bottom > window.innerHeight - 10;
+        if (focoEmInput || foraDaTela) {
+          rolarParaBotaoProximo();
+        }
+      }, delay);
+    });
   }
 
   async function executarFluxoAutoInicioTela1() {
@@ -1337,7 +1370,7 @@
         ok > 0 ? `✓ ${titulo} preenchido (${ok} campos)!` : `⚠️ Nenhum campo editável detectado.`,
         ok > 0 ? '#4ade80' : '#fbbf24'
       );
-      if (ok > 0) setTimeout(rolarParaBotaoProximo, 200);
+      if (ok > 0) setTimeout(() => garantirRolagemProximoSemVoltarFoco(ehDestinatario ? 3 : 2), 220);
     } finally {
       isFilling = false;
     }
@@ -1709,7 +1742,7 @@
 
     hud.innerHTML = `
       <div id="fedex-gol-header" style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:move;user-select:none;flex-shrink:0;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.1 • ${escHtml(titleDestino)}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.2 • ${escHtml(titleDestino)}</span>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           <button type="button" id="fedex-gol-min" title="Minimizar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">${isMinimized ? '+' : '—'}</button>
           <button type="button" id="fedex-gol-close" title="Fechar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">✕</button>
@@ -1811,6 +1844,7 @@
     if (detectedStep !== lastAutoStep) {
       lastAutoStep = detectedStep;
       activeTab = detectedStep;
+      if (detectedStep !== 4) autoTela4RolouFinalizar = false;
       actionFeedbackMsg = '';
       lastUiFingerprint = '';
     }
@@ -1947,6 +1981,10 @@
       } else if (activeTab === 4) {
         const a4 = auditarTela4();
         stateSig += `|s4=${a4.okCount}/${a4.total}`;
+        if (detectedStep === 4 && !autoTela4RolouFinalizar && a4.total > 0 && a4.okCount === a4.total && !estaCarregandoGollog(pageTxt)) {
+          autoTela4RolouFinalizar = true;
+          setTimeout(rolarParaBotaoFinalizar, 250);
+        }
       } else if (activeTab === 5) {
         const d5 = extrairDadosTela5();
         stateSig += `|s5=${d5.referencia}:${d5.valorTotal}`;
