@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.3
-// @description  Abre automaticamente 'Cadastrar AWB' ao carregar a tela inicial do Power Apps e preenche os 13 campos do Pré-Alerta assim que o formulário carrega.
+// @version      13.5
+// @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
 // @match        *://*.powerapps.com/*
@@ -1055,6 +1055,254 @@
   }
 
   // ============================================================================
+  // 4. AUDITORIA RÁPIDA PÓS-PREENCHIMENTO (VALIDAÇÃO DOS 13 CAMPOS NA TELA)
+  // ============================================================================
+  function readClassicDropdownValue(doc, labelCandidates) {
+    let triggerEl = findControlBelowLabel(
+      doc,
+      labelCandidates,
+      '.appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"][aria-haspopup], select'
+    );
+    if (!triggerEl) {
+      const lRect = findLabelRect(doc, labelCandidates);
+      if (lRect) {
+        const probeX = lRect.left + Math.min(Math.max(lRect.width / 2, 45), 90);
+        const probeY = lRect.bottom + 24;
+        const hit = doc.elementFromPoint(probeX, probeY);
+        if (hit) {
+          triggerEl = hit.closest('.appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"]') || hit;
+        }
+      }
+    }
+    if (!triggerEl) return '';
+    if (triggerEl.tagName === 'SELECT') {
+      const opt = triggerEl.options && triggerEl.options[triggerEl.selectedIndex];
+      return String(opt ? opt.textContent : triggerEl.value || '').trim();
+    }
+    return String(triggerEl.textContent || triggerEl.value || '').trim();
+  }
+
+  function isColoredChipBackground(bg) {
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return false;
+    const m = String(bg).match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return false;
+    const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+    const a = m[4] !== undefined ? Number(m[4]) : 1;
+    if (!Number.isFinite(a) || a <= 0.1) return false;
+    // Ignore white/near-white input backgrounds (e.g. #FFFFFF / #FAFAFA)
+    if (r >= 242 && g >= 242 && b >= 242) return false;
+    return true;
+  }
+
+  function hasSelectedChipSignal(el, rect, win) {
+    const chipClassRe = /selected[-_]?item|selectedItems|combobox[-_]?item|appmagic-combobox-item|pill|chip|tag[-_]?item|selectedFound/i;
+    let cur = el;
+    for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
+      if (cur.getAttribute && cur.getAttribute('role') === 'listbox') return false;
+      const cr = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+      // Stop climbing once we reach the full combobox container or form wrapper
+      if (cr && cr.width >= rect.width * 0.82 && depth > 0) break;
+
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      const part = cur.getAttribute ? (cur.getAttribute('data-control-part') || '') : '';
+      if (chipClassRe.test(cls) || /selected|pill|chip/i.test(part)) {
+        return true;
+      }
+      if (cur.tagName === 'LI' && cur.parentElement && cur.parentElement.tagName === 'UL') {
+        const pRole = cur.parentElement.getAttribute ? cur.parentElement.getAttribute('role') : '';
+        if (pRole !== 'listbox' && (!cr || cr.height <= (rect.bottom - rect.top) + 10)) {
+          return true;
+        }
+      }
+      if (win && typeof win.getComputedStyle === 'function') {
+        try {
+          const style = win.getComputedStyle(cur);
+          if (style && isColoredChipBackground(style.backgroundColor)) {
+            if (!cr || (cr.width < rect.width * 0.80 && cr.height >= 12 && cr.height <= (rect.bottom - rect.top) + 6)) {
+              return true;
+            }
+          }
+        } catch (e) {}
+      }
+    }
+    return false;
+  }
+
+  function readComboBoxSelectionStatus(doc, boxRect, labelCandidates) {
+    let rect = boxRect;
+    if (!rect && labelCandidates) {
+      const lRect = findLabelRect(doc, labelCandidates);
+      if (lRect) {
+        rect = { left: lRect.left, right: lRect.left + 320, top: lRect.bottom + 2, bottom: lRect.bottom + 54, width: 320, height: 52 };
+      }
+    }
+    if (!rect) return { selected: false, value: '', typedOnly: '' };
+    const rectWidth = rect.width || (rect.right - rect.left);
+    const normRect = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rectWidth };
+    const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+
+    const selectedTokens = [];
+    const typedTokens = [];
+    const allEls = queryAllDeep(doc);
+    for (const el of allEls) {
+      if (el.closest && el.closest('[role="listbox"]')) continue;
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || r.width < 6 || r.height < 8) continue;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      // Ignore dropdown chevron button on the right edge
+      if (cx > (normRect.right - 32)) continue;
+      if (cx < (normRect.left - 8) || cx > (normRect.right + 8) || cy < (normRect.top - 6) || cy > (normRect.bottom + 6)) continue;
+
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const iv = normalizeText(el.value || '');
+        if (iv && iv.length <= 24) typedTokens.push(iv);
+        continue;
+      }
+
+      if (el.children && el.children.length > 2) continue;
+      const t = normalizeText(el.textContent || '');
+      if (!t || t.length > 24 || t === 'ORIGEM' || t === 'DESTINO') continue;
+
+      if (hasSelectedChipSignal(el, normRect, win)) {
+        selectedTokens.push(t);
+      } else {
+        typedTokens.push(t);
+      }
+    }
+
+    if (selectedTokens.length > 0) {
+      return { selected: true, value: Array.from(new Set(selectedTokens)).join(' '), typedOnly: '' };
+    }
+    return {
+      selected: false,
+      value: '',
+      typedOnly: typedTokens.length > 0 ? Array.from(new Set(typedTokens)).join(' ') : ''
+    };
+  }
+
+  function normalizeDateBrForAudit(val) {
+    const s = String(val || '').trim();
+    const mBr = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (mBr) return `${mBr[1].padStart(2, '0')}/${mBr[2].padStart(2, '0')}/${mBr[3]}`;
+    const mIso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (mIso) return `${mIso[3].padStart(2, '0')}/${mIso[2].padStart(2, '0')}/${mIso[1]}`;
+    return s;
+  }
+
+  function parseCurrencyForAudit(val) {
+    let s = String(val || '').trim().replace(/[^\d.,-]/g, '');
+    if (!s) return NaN;
+    if (s.includes('.') && s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+    else if (s.includes(',')) s = s.replace(',', '.');
+    return parseFloat(s);
+  }
+
+  function auditPowerAppsFormValues(doc, p, origBoxRect, destBoxRect) {
+    const inputsNow = getOrderedFormInputs(doc);
+    const dataEl = inputsNow[0];
+    const finalAwbEl = inputsNow[1];
+    const volEl = inputsNow[2];
+    const pesoRealEl = inputsNow[3];
+    const pesoTaxEl = inputsNow[4];
+    const valorEl = inputsNow[5];
+    const awbBoxEl = inputsNow[inputsNow.length - 1];
+
+    const checks = [];
+    const addCheck = (campo, esperado, atual, ok) => {
+      checks.push({ campo, esperado: String(esperado ?? ''), atual: String(atual ?? ''), ok: Boolean(ok) });
+    };
+
+    // 1. DATA
+    const expData = normalizeDateBrForAudit(p.data || '');
+    const gotData = normalizeDateBrForAudit(dataEl ? dataEl.value : '');
+    addCheck('DATA', expData, gotData || '(vazio)', !expData || gotData === expData);
+
+    // 2. CIA
+    const expCia = normalizeText(p.cia || 'TAM');
+    const gotCia = normalizeText(readClassicDropdownValue(doc, ['CIA']));
+    addCheck('CIA', expCia, gotCia || '(vazio)', gotCia === expCia);
+
+    // 3. SERVIÇO
+    const expServ = normalizeText(p.servico || 'RESERVADO');
+    const gotServ = normalizeText(readClassicDropdownValue(doc, ['SERVICO', 'SERVIÇO']));
+    addCheck('SERVIÇO', expServ, gotServ || '(vazio)', gotServ === expServ || (expServ.length >= 4 && gotServ.startsWith(expServ)));
+
+    // 4. Prefixo CIA
+    const expPref = normalizeText(p.prefixoCia || '957');
+    const gotPref = normalizeText(readClassicDropdownValue(doc, ['PREFIXO CIA']));
+    addCheck('Prefixo CIA', expPref, gotPref || '(vazio)', gotPref === expPref);
+
+    // 5. Final AWB Cia
+    const expFinal = String(p.finalAwbCia ?? '').trim();
+    const gotFinal = String(finalAwbEl ? finalAwbEl.value : '').trim();
+    addCheck('Final AWB Cia', expFinal, gotFinal || '(vazio)', gotFinal === expFinal);
+
+    // 6. TOTAL VOL CIA
+    const expVol = String(p.volumes ?? '').trim();
+    const gotVol = String(volEl ? volEl.value : '').trim();
+    addCheck('TOTAL VOL CIA', expVol, gotVol || '(vazio)', gotVol === expVol || Number(gotVol) === Number(expVol));
+
+    // 7. ORIGEM (exige item selecionado com chip azul na lista, não apenas texto digitado)
+    const expOrig = normalizeText(p.origem || 'GRU');
+    const origStatus = readComboBoxSelectionStatus(doc, origBoxRect, ['ORIGEM']);
+    const origOk = origStatus.selected && (new RegExp('\\b' + expOrig + '\\b').test(origStatus.value) || origStatus.value === expOrig);
+    const origDisplay = origStatus.selected
+      ? origStatus.value
+      : (origStatus.typedOnly ? `${origStatus.typedOnly} (só digitado, não selecionado)` : '(vazio)');
+    addCheck('ORIGEM', expOrig, origDisplay, origOk);
+
+    // 8. DESTINO (exige item selecionado com chip azul na lista, não apenas texto digitado)
+    const expDest = normalizeText(p.destino || '');
+    const destStatus = readComboBoxSelectionStatus(doc, destBoxRect, ['DESTINO']);
+    const destOk = !expDest || (destStatus.selected && (new RegExp('\\b' + expDest + '\\b').test(destStatus.value) || destStatus.value === expDest));
+    const destDisplay = destStatus.selected
+      ? destStatus.value
+      : (destStatus.typedOnly ? `${destStatus.typedOnly} (só digitado, não selecionado)` : '(vazio)');
+    addCheck('DESTINO', expDest, destDisplay, destOk);
+
+    // 9. PESO REAL
+    const expPReal = String(p.pesoReal ?? '').replace(/[.,].*$/, '').trim();
+    const gotPReal = String(pesoRealEl ? pesoRealEl.value : '').replace(/[.,].*$/, '').trim();
+    addCheck('PESO REAL', expPReal, gotPReal || '(vazio)', gotPReal === expPReal);
+
+    // 10. PESO TAXADO
+    const expPTax = String(p.pesoTaxado ?? '').replace(/[.,].*$/, '').trim();
+    const gotPTax = String(pesoTaxEl ? pesoTaxEl.value : '').replace(/[.,].*$/, '').trim();
+    addCheck('PESO TAXADO', expPTax, gotPTax || '(vazio)', gotPTax === expPTax);
+
+    // 11. VALOR TOTAL
+    const expValStr = String(p.valorTotal ?? '').replace('.', ',').trim();
+    const gotValStr = String(valorEl ? valorEl.value : '').trim();
+    const expValNum = parseCurrencyForAudit(expValStr);
+    const gotValNum = parseCurrencyForAudit(gotValStr);
+    const valOk = Number.isFinite(expValNum) && Number.isFinite(gotValNum)
+      ? Math.abs(expValNum - gotValNum) < 0.015
+      : gotValStr === expValStr;
+    addCheck('VALOR TOTAL', expValStr, gotValStr || '(vazio)', valOk);
+
+    // 12. TIPO
+    const expTipo = normalizeText(p.tipo || 'CONS NUMBER');
+    const gotTipo = normalizeText(readClassicDropdownValue(doc, ['TIPO']));
+    addCheck('TIPO', expTipo, gotTipo || '(vazio)', gotTipo === expTipo || (expTipo.length >= 4 && gotTipo.startsWith(expTipo)));
+
+    // 13. AWB FEDEX
+    const expItens = Array.isArray(p.itens) ? p.itens.map(x => String(x || '').trim()).filter(Boolean) : [];
+    const gotItens = String(awbBoxEl ? awbBoxEl.value : '').split(/[\r\n]+/).map(x => x.trim()).filter(Boolean);
+    const itensOk = expItens.length === gotItens.length && expItens.every((v, idx) => gotItens[idx] === v);
+    addCheck('AWB FEDEX', `${expItens.length} item(ns)`, `${gotItens.length} item(ns)`, itensOk);
+
+    const passed = checks.filter(c => c.ok).length;
+    const failed = checks.filter(c => !c.ok);
+    return {
+      validated: failed.length === 0,
+      passed,
+      total: checks.length,
+      failed
+    };
+  }
+
+  // ============================================================================
   // EXECUÇÃO COMPLETA DOS 13 CAMPOS
   // ============================================================================
   async function fillPowerAppsFormInDoc(doc, rawPayload) {
@@ -1148,6 +1396,8 @@
       }
 
       // 11. ORIGEM e 12. DESTINO (Seleção única instantânea sem repetir)
+      let origBoxRectAudit = null;
+      let destBoxRectAudit = null;
       if (pesoRealInputEl && pesoTaxInputEl && finalAwbInputEl) {
         const rRow3 = pesoRealInputEl.getBoundingClientRect();
         const rCol1 = pesoTaxInputEl.getBoundingClientRect();
@@ -1171,6 +1421,8 @@
           height: rRow3.height
         };
 
+        origBoxRectAudit = origBoxRect;
+        destBoxRectAudit = destBoxRect;
         const okOrig = await selectComboBoxByGridRect(doc, origBoxRect, p.origem || 'GRU', plainInputsSet);
         if (okOrig) filledCount++;
         await sleep(140);
@@ -1188,7 +1440,12 @@
 
       lastAutoFilledBlockKey = `${p.blockId}_${p.timestamp || ''}`;
       installSalvarButtonHook(doc);
-      updateHudStatus(`✓ Campos preenchidos (${filledCount}/13)! Confira e clique em SALVAR.`, '#10b981');
+
+      // Auditoria rápida pós-preenchimento direto nos controles renderizados na tela
+      updateHudStatus('🔎 Auditando os 13 campos preenchidos...', '#38bdf8');
+      await sleep(240);
+      const auditRes = auditPowerAppsFormValues(doc, p, origBoxRectAudit, destBoxRectAudit);
+      updateHudAudit(auditRes);
       return true;
     } catch (err) {
       updateHudStatus('⚠️ Erro parcial ao preencher: ' + (err.message || err), '#f59e0b');
@@ -1251,11 +1508,9 @@
         tryAutoOpenCadastrarAndFill(data.payload, true);
       }
     } else if (data.type === 'FEDEX_PA_HUD_STATUS' && IS_TOP_WINDOW) {
-      const el = document.getElementById('fedex-pa-hud-status');
-      if (el) {
-        el.textContent = data.msg;
-        el.style.color = data.color || '#38bdf8';
-      }
+      updateHudStatus(data.msg, data.color);
+    } else if (data.type === 'FEDEX_PA_HUD_AUDIT' && IS_TOP_WINDOW && data.audit) {
+      renderHudAuditInTop(data.audit);
     } else if (data.type === 'FEDEX_PA_SALVAR_CLICKED' && IS_TOP_WINDOW && data.payload) {
       notifyPreAlertaConcluido(data.payload);
     }
@@ -1278,13 +1533,14 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.3 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.5 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
-        <div id="fedex-pa-hud-status" style="padding:6px 8px;border-radius:8px;background:#1e293b;color:#38bdf8;font-weight:700;font-size:11px;margin-bottom:8px;">
+        <div id="fedex-pa-hud-status" style="padding:6px 8px;border-radius:8px;background:#1e293b;color:#38bdf8;font-weight:700;font-size:11px;margin-bottom:6px;">
           Pronto para preencher (${p.cia} • ${p.prefixoCia}-${p.finalAwbCia})
         </div>
+        <div id="fedex-pa-hud-audit-details" style="display:none;padding:6px 8px;border-radius:8px;background:#3f1d2b;border:1px solid #ef4444;color:#fecaca;font-size:10.5px;line-height:1.4;margin-bottom:8px;max-height:110px;overflow-y:auto;"></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;font-size:11px;background:#1e293b;padding:8px;border-radius:8px;margin-bottom:8px;">
           <div><span style="color:#94a3b8;">Data:</span> <b>${p.data}</b></div>
           <div><span style="color:#94a3b8;">CIA/Serv:</span> <b>${p.cia} / ${p.servico}</b></div>
@@ -1308,12 +1564,60 @@
     });
   }
 
+  function renderHudAuditInTop(auditRes) {
+    const el = document.getElementById('fedex-pa-hud-status');
+    const det = document.getElementById('fedex-pa-hud-audit-details');
+    if (!el || !auditRes) return;
+    if (auditRes.validated) {
+      el.textContent = `✅ VALIDADO (${auditRes.passed}/${auditRes.total}) — Tudo conferido! Pode clicar em SALVAR.`;
+      el.style.color = '#34d399';
+      el.style.background = '#064e3b';
+      el.style.border = '1px solid #10b981';
+      if (det) {
+        det.style.display = 'none';
+        det.textContent = '';
+      }
+    } else {
+      const nomes = (auditRes.failed || []).map(f => f.campo).join(', ');
+      el.textContent = `❌ NÃO VALIDADO (${auditRes.passed}/${auditRes.total}) — Revisar: ${nomes}`;
+      el.style.color = '#fca5a5';
+      el.style.background = '#450a0a';
+      el.style.border = '1px solid #ef4444';
+      if (det) {
+        det.style.display = 'block';
+        det.textContent = '';
+        for (const f of (auditRes.failed || [])) {
+          const line = document.createElement('div');
+          line.textContent = `• ${f.campo}: esp. "${f.esperado}" | tela "${f.atual}"`;
+          det.appendChild(line);
+        }
+      }
+    }
+  }
+
+  function updateHudAudit(auditRes) {
+    if (IS_TOP_WINDOW) {
+      renderHudAuditInTop(auditRes);
+    } else {
+      try {
+        window.top.postMessage({ type: 'FEDEX_PA_HUD_AUDIT', audit: auditRes }, '*');
+      } catch (e) {}
+    }
+  }
+
   function updateHudStatus(msg, colorHex) {
     if (IS_TOP_WINDOW) {
       const el = document.getElementById('fedex-pa-hud-status');
+      const det = document.getElementById('fedex-pa-hud-audit-details');
       if (el) {
         el.textContent = msg;
         el.style.color = colorHex || '#38bdf8';
+        el.style.background = '#1e293b';
+        el.style.border = 'none';
+      }
+      if (det) {
+        det.style.display = 'none';
+        det.textContent = '';
       }
     } else {
       try {
