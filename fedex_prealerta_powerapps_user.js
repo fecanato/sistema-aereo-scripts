@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.2
+// @version      13.3
 // @description  Abre automaticamente 'Cadastrar AWB' ao carregar a tela inicial do Power Apps e preenche os 13 campos do Pré-Alerta assim que o formulário carrega.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -449,17 +449,28 @@
     const r = el.getBoundingClientRect();
     if (r.width < 12 || r.height < 12 || r.bottom <= 0 || r.right <= 0) return false;
     try {
-      const st = (doc.defaultView || window).getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.15) return false;
+      if (typeof el.checkVisibility === 'function') {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      }
+      const win = doc.defaultView || window;
+      let cur = el;
+      let hops = 0;
+      while (cur && cur.nodeType === 1 && hops < 12) {
+        const st = win.getComputedStyle(cur);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.15) return false;
+        cur = cur.parentElement;
+        hops++;
+      }
     } catch (e) {}
     return true;
   }
 
-  function hasBlockingPowerAppsLoader(doc) {
+  function isPointBlockedByLoader(doc, cx, cy) {
     try {
-      const loaders = doc.querySelectorAll('[role="progressbar"], .loading-spinner, .appmagic-loading-screen, .pa-loading, .splash-screen, #loadingScreen');
-      for (const ld of loaders) {
-        if (isElementVisibleOnScreen(doc, ld)) return true;
+      const topEl = doc.elementFromPoint(cx, cy);
+      if (!topEl) return false;
+      if (topEl.closest('[role="progressbar"], .loading-spinner, .appmagic-loading-screen, .pa-loading, .splash-screen, #loadingScreen')) {
+        return true;
       }
     } catch (e) {}
     return false;
@@ -469,35 +480,81 @@
     const docs = getAllAccessibleDocuments(document);
     for (const doc of docs) {
       if (doc.readyState && doc.readyState !== 'complete') continue;
-      if (hasBlockingPowerAppsLoader(doc)) continue;
       const allEls = queryAllDeep(doc);
       let bestLabel = null;
       let bestArea = Infinity;
       let hasHomeSibling = false;
 
+      // 1) Busca por texto, aria-label, title ou alt ("CADASTRAR AWB")
       for (const el of allEls) {
-        if (el.children && el.children.length > 3) continue;
         const txt = normalizeText(el.textContent || '');
-        if (!txt || txt.length > 30) continue;
-        if (txt === 'EDITAR AWB' || txt === 'RELATORIO' || txt === 'CONTROLE DE AWB') {
+        const attrTxt = normalizeText(
+          `${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''} ${el.getAttribute?.('alt') || ''}`
+        );
+        const ctrlName = normalizeText(el.getAttribute?.('data-control-name') || '');
+
+        if (txt === 'EDITAR AWB' || txt === 'RELATORIO' || txt === 'CONTROLE DE AWB' || attrTxt.includes('EDITAR AWB') || attrTxt.includes('RELATORIO')) {
           if (isElementVisibleOnScreen(doc, el)) hasHomeSibling = true;
-          continue;
         }
-        if (txt === 'CADASTRAR AWB' && isElementVisibleOnScreen(doc, el)) {
-          const r = el.getBoundingClientRect();
-          if (r.width >= 40 && r.height >= 12 && r.width <= 650 && r.height <= 320) {
-            const area = r.width * r.height;
-            if (area < bestArea) {
-              bestArea = area;
-              bestLabel = el;
-            }
+
+        const isTextMatch = (txt === 'CADASTRAR AWB') || (txt.length <= 28 && txt.includes('CADASTRAR AWB'));
+        const isAttrMatch = attrTxt.includes('CADASTRAR AWB') || (ctrlName.includes('CADASTRAR') && !ctrlName.includes('LABEL'));
+        if (!isTextMatch && !isAttrMatch) continue;
+
+        if (!isElementVisibleOnScreen(doc, el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width >= 36 && r.height >= 12 && r.width <= 680 && r.height <= 360) {
+          const area = r.width * r.height;
+          if (area < bestArea) {
+            bestArea = area;
+            bestLabel = el;
           }
         }
       }
 
       if (bestLabel) {
         const clickable = bestLabel.closest('button, [role="button"], .appmagic-button, .appmagic-button-wrapper, [data-control-name], [tabindex]') || bestLabel;
-        return { doc, labelEl: bestLabel, clickableEl: clickable, hasHomeSibling };
+        const r = clickable.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        if (!isPointBlockedByLoader(doc, cx, cy)) {
+          return { doc, labelEl: bestLabel, clickableEl: clickable, hasHomeSibling };
+        }
+      }
+
+      // 2) Fallback visual para cards de imagem no Power Apps (3 botões lado a lado: Cadastrar | Editar | Relatório)
+      const imgOrBtns = Array.from(doc.querySelectorAll('img, button, [role="button"], .appmagic-image, [data-control-name]')).filter(el => {
+        if (!isElementVisibleOnScreen(doc, el)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= 100 && r.width <= 420 && r.height >= 60 && r.height <= 260 && r.top > 120;
+      });
+      if (imgOrBtns.length >= 3) {
+        for (let i = 0; i < imgOrBtns.length; i++) {
+          const r0 = imgOrBtns[i].getBoundingClientRect();
+          const rowGroup = imgOrBtns.filter(other => {
+            const ro = other.getBoundingClientRect();
+            return Math.abs(ro.top - r0.top) <= 45 &&
+              Math.abs(ro.width - r0.width) <= 65 &&
+              Math.abs(ro.height - r0.height) <= 55;
+          });
+          // Deduplica elementos aninhados na mesma coordenada horizontal
+          const distinctCols = [];
+          rowGroup.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+          for (const cand of rowGroup) {
+            const rc = cand.getBoundingClientRect();
+            if (!distinctCols.some(d => Math.abs(d.getBoundingClientRect().left - rc.left) < 50)) {
+              distinctCols.push(cand);
+            }
+          }
+          if (distinctCols.length === 3) {
+            const leftCard = distinctCols[0];
+            const clickable = leftCard.closest('button, [role="button"], .appmagic-button, .appmagic-button-wrapper, [data-control-name], [tabindex]') || leftCard;
+            const rc = clickable.getBoundingClientRect();
+            if (!isPointBlockedByLoader(doc, rc.left + rc.width / 2, rc.top + rc.height / 2)) {
+              return { doc, labelEl: leftCard, clickableEl: clickable, hasHomeSibling: true };
+            }
+          }
+        }
       }
     }
     return null;
@@ -541,9 +598,20 @@
 
       const clickBtn = (targetInfo) => {
         if (!targetInfo) return;
-        simulateRealClick(targetInfo.clickableEl);
-        if (targetInfo.labelEl && targetInfo.labelEl !== targetInfo.clickableEl) {
-          simulateRealClick(targetInfo.labelEl);
+        const baseEl = targetInfo.clickableEl || targetInfo.labelEl;
+        const r = baseEl.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const hitEl = targetInfo.doc && targetInfo.doc.elementFromPoint ? targetInfo.doc.elementFromPoint(cx, cy) : null;
+        if (hitEl && hitEl !== baseEl && hitEl !== targetInfo.labelEl) {
+          simulateRealClick(hitEl, cx, cy);
+          try { hitEl.click(); } catch (e) {}
+        }
+        simulateRealClick(baseEl, cx, cy);
+        try { baseEl.click(); } catch (e) {}
+        if (targetInfo.labelEl && targetInfo.labelEl !== baseEl) {
+          simulateRealClick(targetInfo.labelEl, cx, cy);
+          try { targetInfo.labelEl.click(); } catch (e) {}
         }
       };
 
@@ -1210,7 +1278,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.2 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.3 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
