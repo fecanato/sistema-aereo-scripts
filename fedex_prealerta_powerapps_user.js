@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.1
-// @description  Preenche automaticamente os 13 campos do Pré-Alerta no Microsoft Power Apps (seleção instantânea via teclado sem repetição em ORIGEM/DESTINO e calendário DATA).
+// @version      13.2
+// @description  Abre automaticamente 'Cadastrar AWB' ao carregar a tela inicial do Power Apps e preenche os 13 campos do Pré-Alerta assim que o formulário carrega.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
 // @match        *://*.powerapps.com/*
@@ -29,7 +29,11 @@
 
   let currentPayload = null;
   let fillInProgress = false;
+  let autoNavInProgress = false;
+  let initLoopInFlight = false;
   let lastAutoFilledBlockKey = '';
+  let lastAutoClickedCadastrarKey = '';
+  let cadastrarReadySinceTs = 0;
   let saveHookInstalledDocs = new WeakSet();
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -435,10 +439,154 @@
   function findPowerAppsFormDocument() {
     const docs = getAllAccessibleDocuments(document);
     for (const d of docs) {
-      const inputs = d.querySelectorAll('input, textarea');
-      if (inputs.length >= 5) return d;
+      if (getOrderedFormInputs(d).length >= 5) return d;
     }
     return null;
+  }
+
+  function isElementVisibleOnScreen(doc, el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 12 || r.height < 12 || r.bottom <= 0 || r.right <= 0) return false;
+    try {
+      const st = (doc.defaultView || window).getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.15) return false;
+    } catch (e) {}
+    return true;
+  }
+
+  function hasBlockingPowerAppsLoader(doc) {
+    try {
+      const loaders = doc.querySelectorAll('[role="progressbar"], .loading-spinner, .appmagic-loading-screen, .pa-loading, .splash-screen, #loadingScreen');
+      for (const ld of loaders) {
+        if (isElementVisibleOnScreen(doc, ld)) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function findCadastrarAwbControl() {
+    const docs = getAllAccessibleDocuments(document);
+    for (const doc of docs) {
+      if (doc.readyState && doc.readyState !== 'complete') continue;
+      if (hasBlockingPowerAppsLoader(doc)) continue;
+      const allEls = queryAllDeep(doc);
+      let bestLabel = null;
+      let bestArea = Infinity;
+      let hasHomeSibling = false;
+
+      for (const el of allEls) {
+        if (el.children && el.children.length > 3) continue;
+        const txt = normalizeText(el.textContent || '');
+        if (!txt || txt.length > 30) continue;
+        if (txt === 'EDITAR AWB' || txt === 'RELATORIO' || txt === 'CONTROLE DE AWB') {
+          if (isElementVisibleOnScreen(doc, el)) hasHomeSibling = true;
+          continue;
+        }
+        if (txt === 'CADASTRAR AWB' && isElementVisibleOnScreen(doc, el)) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 40 && r.height >= 12 && r.width <= 650 && r.height <= 320) {
+            const area = r.width * r.height;
+            if (area < bestArea) {
+              bestArea = area;
+              bestLabel = el;
+            }
+          }
+        }
+      }
+
+      if (bestLabel) {
+        const clickable = bestLabel.closest('button, [role="button"], .appmagic-button, .appmagic-button-wrapper, [data-control-name], [tabindex]') || bestLabel;
+        return { doc, labelEl: bestLabel, clickableEl: clickable, hasHomeSibling };
+      }
+    }
+    return null;
+  }
+
+  async function tryAutoOpenCadastrarAndFill(rawPayload, forceManual = false) {
+    if (!rawPayload || !rawPayload.blockId || fillInProgress || autoNavInProgress) return false;
+    const p = sanitizePayloadIata(rawPayload);
+    const bKey = `${p.blockId}_${p.timestamp || ''}`;
+    if (!forceManual && (lastAutoFilledBlockKey === bKey || lastAutoClickedCadastrarKey === bKey)) return false;
+
+    const existingForm = findPowerAppsFormDocument();
+    if (existingForm) {
+      installSalvarButtonHook(existingForm);
+      return await fillPowerAppsFormInDoc(existingForm, p);
+    }
+
+    const found = findCadastrarAwbControl();
+    if (!found) {
+      cadastrarReadySinceTs = 0;
+      return false;
+    }
+
+    // Garante que a tela inicial terminou de renderizar 100% (estável por >= 450ms ou com cards irmãos visíveis)
+    const now = Date.now();
+    if (!cadastrarReadySinceTs) cadastrarReadySinceTs = now;
+    if (!forceManual && !found.hasHomeSibling && (now - cadastrarReadySinceTs) < 450) {
+      updateHudStatus('⏳ Aguardando tela inicial carregar 100%...', '#38bdf8');
+      return false;
+    }
+
+    autoNavInProgress = true;
+    try {
+      // Pequeno respiro de estabilização para Power Apps concluir o binding do botão
+      await sleep(forceManual ? 120 : 350);
+      if (findPowerAppsFormDocument()) {
+        const fDoc = findPowerAppsFormDocument();
+        installSalvarButtonHook(fDoc);
+        return await fillPowerAppsFormInDoc(fDoc, p);
+      }
+
+      const clickBtn = (targetInfo) => {
+        if (!targetInfo) return;
+        simulateRealClick(targetInfo.clickableEl);
+        if (targetInfo.labelEl && targetInfo.labelEl !== targetInfo.clickableEl) {
+          simulateRealClick(targetInfo.labelEl);
+        }
+      };
+
+      updateHudStatus('🚀 Tela carregada! Abrindo "Cadastrar AWB"...', '#38bdf8');
+      lastAutoClickedCadastrarKey = bKey;
+      clickBtn(found);
+
+      // Aguarda a troca de página e o carregamento completo dos campos do formulário (até 12s)
+      const waitStart = Date.now();
+      let retriedClick = false;
+      let formDoc = null;
+      while ((Date.now() - waitStart) < 12000) {
+        await sleep(220);
+        const candidateDoc = findPowerAppsFormDocument();
+        if (candidateDoc && getOrderedFormInputs(candidateDoc).length >= 6) {
+          formDoc = candidateDoc;
+          break;
+        }
+        // Se após 2.2s ainda estiver na tela inicial, tenta um segundo clique seguro
+        if (!retriedClick && (Date.now() - waitStart) >= 2200) {
+          const stillHome = findCadastrarAwbControl();
+          if (stillHome) {
+            retriedClick = true;
+            clickBtn(stillHome);
+          }
+        }
+      }
+
+      if (!formDoc) {
+        // Permite tentar novamente se o clique não trocou a tela
+        lastAutoClickedCadastrarKey = '';
+        updateHudStatus('⚠️ Clique em "Cadastrar AWB" para abrir o formulário.', '#f59e0b');
+        return false;
+      }
+
+      updateHudStatus('⏳ Formulário aberto! Aguardando campos estabilizarem...', '#f59e0b');
+      await sleep(450);
+      installSalvarButtonHook(formDoc);
+      return await fillPowerAppsFormInDoc(formDoc, p);
+    } finally {
+      autoNavInProgress = false;
+      cadastrarReadySinceTs = 0;
+    }
   }
 
   function getOrderedFormInputs(doc) {
@@ -988,8 +1136,10 @@
     const formDoc = findPowerAppsFormDocument();
     if (formDoc) {
       await fillPowerAppsFormInDoc(formDoc, p);
+    } else if (findCadastrarAwbControl()) {
+      await tryAutoOpenCadastrarAndFill(p, true);
     } else if (IS_TOP_WINDOW) {
-      updateHudStatus('⏳ Enviando preenchimento para o formulário do Power Apps...', '#f59e0b');
+      updateHudStatus('⏳ Enviando comando para o Power Apps...', '#f59e0b');
       broadcastToChildIframes({ type: 'FEDEX_PA_EXEC_FILL', payload: p });
     }
   }
@@ -1017,14 +1167,20 @@
       saveLocalPayload(data.payload);
       const formDoc = findPowerAppsFormDocument();
       const bKey = `${data.payload.blockId}_${data.payload.timestamp || ''}`;
-      if (formDoc && lastAutoFilledBlockKey !== bKey) {
+      if (formDoc && lastAutoFilledBlockKey !== bKey && !fillInProgress) {
         fillPowerAppsFormInDoc(formDoc, data.payload);
+      } else if (!formDoc && lastAutoFilledBlockKey !== bKey && lastAutoClickedCadastrarKey !== bKey) {
+        tryAutoOpenCadastrarAndFill(data.payload, false);
       }
     } else if (data.type === 'FEDEX_PA_EXEC_FILL' && data.payload) {
       saveLocalPayload(data.payload);
+      lastAutoFilledBlockKey = '';
+      lastAutoClickedCadastrarKey = '';
       const formDoc = findPowerAppsFormDocument();
       if (formDoc) {
         fillPowerAppsFormInDoc(formDoc, data.payload);
+      } else if (findCadastrarAwbControl()) {
+        tryAutoOpenCadastrarAndFill(data.payload, true);
       }
     } else if (data.type === 'FEDEX_PA_HUD_STATUS' && IS_TOP_WINDOW) {
       const el = document.getElementById('fedex-pa-hud-status');
@@ -1054,7 +1210,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.1 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.2 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
@@ -1079,6 +1235,7 @@
     document.getElementById('fedex-pa-hud-close')?.addEventListener('click', () => hud.remove());
     document.getElementById('fedex-pa-btn-refill')?.addEventListener('click', () => {
       lastAutoFilledBlockKey = '';
+      lastAutoClickedCadastrarKey = '';
       triggerFillEverywhere(currentPayload);
     });
   }
@@ -1098,30 +1255,38 @@
   }
 
   async function initLoop() {
-    checkUrlHashForPayload();
-    let p = loadLocalPayload();
-    if (!p) {
-      p = await fetchCloudQueuePayload();
-      if (p) saveLocalPayload(p);
-    }
-    if (p && p.blockId) {
-      p = sanitizePayloadIata(p);
-      currentPayload = p;
-      if (IS_TOP_WINDOW) {
-        renderOrUpdateHud(p);
-        broadcastToChildIframes({ type: 'FEDEX_PA_SYNC_PAYLOAD', payload: p });
+    if (initLoopInFlight || fillInProgress || autoNavInProgress) return;
+    initLoopInFlight = true;
+    try {
+      checkUrlHashForPayload();
+      let p = loadLocalPayload();
+      if (!p) {
+        p = await fetchCloudQueuePayload();
+        if (p) saveLocalPayload(p);
       }
-      const formDoc = findPowerAppsFormDocument();
-      if (formDoc) {
-        installSalvarButtonHook(formDoc);
+      if (p && p.blockId) {
+        p = sanitizePayloadIata(p);
+        currentPayload = p;
+        if (IS_TOP_WINDOW) {
+          renderOrUpdateHud(p);
+          broadcastToChildIframes({ type: 'FEDEX_PA_SYNC_PAYLOAD', payload: p });
+        }
         const bKey = `${p.blockId}_${p.timestamp || ''}`;
-        if (lastAutoFilledBlockKey !== bKey && !fillInProgress) {
-          await fillPowerAppsFormInDoc(formDoc, p);
+        const formDoc = findPowerAppsFormDocument();
+        if (formDoc) {
+          installSalvarButtonHook(formDoc);
+          if (lastAutoFilledBlockKey !== bKey && !fillInProgress) {
+            await fillPowerAppsFormInDoc(formDoc, p);
+          }
+        } else if (lastAutoFilledBlockKey !== bKey && lastAutoClickedCadastrarKey !== bKey) {
+          await tryAutoOpenCadastrarAndFill(p, false);
         }
       }
+    } finally {
+      initLoopInFlight = false;
     }
   }
 
-  setInterval(initLoop, 1600);
-  setTimeout(initLoop, 500);
+  setInterval(initLoop, 1000);
+  setTimeout(initLoop, 450);
 })();
