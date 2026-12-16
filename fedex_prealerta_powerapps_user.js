@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.7
+// @version      13.8
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -13,6 +13,7 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_xmlhttpRequest
+// @grant        window.close
 // @connect      megozyczcjpqqozbdqrn.supabase.co
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_prealerta_powerapps_user.js
@@ -37,6 +38,10 @@
   let saveHookInstalledDocs = new WeakSet();
   let saveButtonLocked = false;
   let saveLockReason = '';
+  let salvarClickedAt = 0;
+  let saveSuccessWatcherTimer = null;
+  let closeTabScheduled = false;
+  let cloudSyncDonePromise = null;
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -1572,9 +1577,76 @@
       if (blockIfLocked(ev)) return;
       if (!currentPayload) return;
       if (isTargetSalvarButton(ev.target)) {
-        notifyPreAlertaConcluido(currentPayload);
+        cloudSyncDonePromise = notifyPreAlertaConcluido(currentPayload);
+        startWatchSaveSuccessBanner();
+        if (IS_TOP_WINDOW) {
+          broadcastToChildIframes({ type: 'FEDEX_PA_WATCH_SAVE_SUCCESS' });
+        }
       }
     }, true);
+  }
+
+  function hasPowerAppsSaveSuccessBanner() {
+    const docs = getAllAccessibleDocuments();
+    let foundSuccess = false;
+    for (const d of docs) {
+      let bodyText = '';
+      try {
+        bodyText = normalizeText((d.body && (d.body.innerText || d.body.textContent)) || '');
+      } catch (e) {}
+      if (!bodyText) continue;
+      if (
+        bodyText.includes('UMA ENTRADA E OBRIGATORIA') ||
+        bodyText.includes('CAMPOS COM PROBLEMAS') ||
+        bodyText.includes('ERRO AO SALVAR')
+      ) {
+        return false;
+      }
+      if (
+        bodyText.includes('REGISTROS SALVOS COM SUCESSO') ||
+        bodyText.includes('AWB CADASTRADO COM SUCESSO')
+      ) {
+        foundSuccess = true;
+      }
+    }
+    return foundSuccess;
+  }
+
+  async function triggerCloseTabAfterSaveSuccess() {
+    if (closeTabScheduled) return;
+    closeTabScheduled = true;
+    if (saveSuccessWatcherTimer) {
+      clearInterval(saveSuccessWatcherTimer);
+      saveSuccessWatcherTimer = null;
+    }
+    if (!IS_TOP_WINDOW) {
+      try { window.top.postMessage({ type: 'FEDEX_PA_SAVE_SUCCESS_CONFIRMED' }, '*'); } catch (e) {}
+      return;
+    }
+    updateHudStatus('✅ AWB cadastrado com sucesso! Fechando aba...', '#34d399');
+    try {
+      if (cloudSyncDonePromise) {
+        await Promise.race([cloudSyncDonePromise, sleep(2500)]);
+      }
+    } catch (e) {}
+    await sleep(650);
+    try { window.close(); } catch (e) {}
+  }
+
+  function startWatchSaveSuccessBanner() {
+    salvarClickedAt = Date.now();
+    closeTabScheduled = false;
+    if (saveSuccessWatcherTimer) clearInterval(saveSuccessWatcherTimer);
+    saveSuccessWatcherTimer = setInterval(() => {
+      if (closeTabScheduled || (Date.now() - salvarClickedAt) > 45000) {
+        clearInterval(saveSuccessWatcherTimer);
+        saveSuccessWatcherTimer = null;
+        return;
+      }
+      if (hasPowerAppsSaveSuccessBanner()) {
+        triggerCloseTabAfterSaveSuccess();
+      }
+    }, 350);
   }
 
   window.addEventListener('message', (ev) => {
@@ -1605,7 +1677,13 @@
     } else if (data.type === 'FEDEX_PA_HUD_AUDIT' && IS_TOP_WINDOW && data.audit) {
       renderHudAuditInTop(data.audit);
     } else if (data.type === 'FEDEX_PA_SALVAR_CLICKED' && IS_TOP_WINDOW && data.payload) {
-      notifyPreAlertaConcluido(data.payload);
+      cloudSyncDonePromise = notifyPreAlertaConcluido(data.payload);
+      startWatchSaveSuccessBanner();
+      broadcastToChildIframes({ type: 'FEDEX_PA_WATCH_SAVE_SUCCESS' });
+    } else if (data.type === 'FEDEX_PA_WATCH_SAVE_SUCCESS') {
+      startWatchSaveSuccessBanner();
+    } else if (data.type === 'FEDEX_PA_SAVE_SUCCESS_CONFIRMED' && IS_TOP_WINDOW) {
+      triggerCloseTabAfterSaveSuccess();
     }
   });
 
@@ -1626,7 +1704,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.7 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.8 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
