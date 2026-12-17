@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.8
+// @version      13.9
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -34,6 +34,7 @@
   let initLoopInFlight = false;
   let lastAutoFilledBlockKey = '';
   let lastAutoClickedCadastrarKey = '';
+  let lastAutoSavedBlockKey = '';
   let cadastrarReadySinceTs = 0;
   let saveHookInstalledDocs = new WeakSet();
   let saveButtonLocked = false;
@@ -1468,10 +1469,15 @@
       const auditRes = auditPowerAppsFormValues(doc, p, origBoxRectAudit, destBoxRectAudit);
       if (auditRes.validated) {
         setSaveButtonLock(doc, false);
+        updateHudAudit({ ...auditRes, autoSaving: true });
+        const clicked = await triggerAutoClickSalvar(doc, lastAutoFilledBlockKey);
+        if (!clicked) {
+          updateHudAudit({ ...auditRes, autoSaving: false });
+        }
       } else {
         setSaveButtonLock(doc, true, 'Botão SALVAR bloqueado: auditoria detectou divergência. Clique em Refazer Preenchimento.');
+        updateHudAudit(auditRes);
       }
-      updateHudAudit(auditRes);
       return true;
     } catch (err) {
       setSaveButtonLock(doc, true, 'Botão SALVAR bloqueado devido a erro no preenchimento.');
@@ -1510,6 +1516,42 @@
       if (wrapper) results.add(wrapper);
     }
     return Array.from(results);
+  }
+
+  function findPrimarySalvarButton(doc = document) {
+    const els = findSalvarButtonElements(doc).filter(el => {
+      try {
+        const r = el.getBoundingClientRect();
+        return r.width > 30 && r.height > 18;
+      } catch (e) {
+        return false;
+      }
+    });
+    if (!els.length) return null;
+    const preferred = els.find(el =>
+      el.tagName === 'BUTTON' ||
+      (el.getAttribute && el.getAttribute('role') === 'button') ||
+      (el.className && typeof el.className === 'string' && el.className.includes('appmagic-button'))
+    );
+    return preferred || els[0];
+  }
+
+  async function triggerAutoClickSalvar(doc, bKey) {
+    if (!doc || !bKey || saveButtonLocked || lastAutoSavedBlockKey === bKey) return false;
+    await sleep(350);
+    if (saveButtonLocked || lastAutoSavedBlockKey === bKey) return false;
+    const btn = findPrimarySalvarButton(doc);
+    if (!btn) return false;
+    try { btn.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+    await sleep(80);
+    const r = btn.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const hitEl = doc.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
+    const target = (hitEl && isTargetSalvarButton(hitEl)) ? hitEl : btn;
+    lastAutoSavedBlockKey = bKey;
+    simulateRealClick(target, cx, cy);
+    return true;
   }
 
   function applySaveButtonLockStyles(doc = document) {
@@ -1666,6 +1708,7 @@
       saveLocalPayload(data.payload);
       lastAutoFilledBlockKey = '';
       lastAutoClickedCadastrarKey = '';
+      lastAutoSavedBlockKey = '';
       const formDoc = findPowerAppsFormDocument();
       if (formDoc) {
         fillPowerAppsFormInDoc(formDoc, data.payload);
@@ -1704,7 +1747,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.8 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.9 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
@@ -1734,6 +1777,7 @@
     document.getElementById('fedex-pa-btn-refill')?.addEventListener('click', () => {
       lastAutoFilledBlockKey = '';
       lastAutoClickedCadastrarKey = '';
+      lastAutoSavedBlockKey = '';
       triggerFillEverywhere(currentPayload);
     });
     document.getElementById('fedex-pa-btn-reload-refill')?.addEventListener('click', () => {
@@ -1752,7 +1796,9 @@
     const btnReload = document.getElementById('fedex-pa-btn-reload-refill');
     if (!el || !auditRes) return;
     if (auditRes.validated) {
-      el.textContent = `✅ VALIDADO (${auditRes.passed}/${auditRes.total}) — Tudo conferido! Pode clicar em SALVAR.`;
+      el.textContent = auditRes.autoSaving
+        ? `✅ VALIDADO (${auditRes.passed}/${auditRes.total}) — Salvando automaticamente...`
+        : `✅ VALIDADO (${auditRes.passed}/${auditRes.total}) — Tudo conferido! Pode clicar em SALVAR.`;
       el.style.color = '#34d399';
       el.style.background = '#064e3b';
       el.style.border = '1px solid #10b981';
