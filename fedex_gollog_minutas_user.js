@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Painel Inteligente GOLLOG
 // @namespace    https://fedex.aereo.gestao.minutas
-// @version      13.2
+// @version      13.3
 // @description  Copiloto GOLLOG semiautomático: marca Categoria/DVS/Remessa sozinho, seleciona Retirada GOLLOG e Embalagem Saco automaticamente e fecha a aba após validação Gemini.
 // @author       Sistema Aéreo FedEx
 // @match        https://servicos.gollog.com.br/*
@@ -27,7 +27,7 @@
   // 1. PONTE NETLIFY (Gestão de Minutas -> Tampermonkey)
   // =========================================================================
   if (HOST.includes('netlify.app')) {
-    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.2 conectada!');
+    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.3 conectada!');
 
     let lastSyncedTs = 0;
 
@@ -351,25 +351,33 @@
     return rolarParaBotaoAcao(['FINALIZAR', 'FINALIZAR PEDIDO']);
   }
 
+  let _scrollGuardTimer = null;
   function garantirRolagemProximoSemVoltarFoco(etapaEsperada) {
+    if (_scrollGuardTimer) {
+      clearTimeout(_scrollGuardTimer);
+      _scrollGuardTimer = null;
+    }
+    try {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+    } catch (_) {}
     rolarParaBotaoProximo();
-    // Protege contra o autofocus tardio do Angular da GOLLOG no campo NÚMERO que puxa a tela de volta para cima
-    [550, 1050].forEach((delay) => {
-      setTimeout(() => {
-        if (lastAutoStep !== etapaEsperada || activeTab !== etapaEsperada) return;
-        const ae = document.activeElement;
-        const focoEmInput = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA');
-        const btns = getPageElementsExcludingHud('button, a, [role="button"]');
-        const btnProx = btns.find((el) => {
-          const t = norm(el.innerText || el.textContent || '');
-          return t === 'PROXIMO' || t === 'AVANCAR';
-        });
-        const foraDaTela = btnProx && btnProx.getBoundingClientRect().bottom > window.innerHeight - 10;
-        if (focoEmInput || foraDaTela) {
-          rolarParaBotaoProximo();
-        }
-      }, delay);
-    });
+    // Verificação única pós-render caso o botão PRÓXIMO ainda esteja abaixo da dobra
+    _scrollGuardTimer = setTimeout(() => {
+      _scrollGuardTimer = null;
+      if (lastAutoStep !== etapaEsperada || activeTab !== etapaEsperada) return;
+      const btns = getPageElementsExcludingHud('button, a, [role="button"]');
+      const btnProx = btns.find((el) => {
+        const t = norm(el.innerText || el.textContent || '');
+        return t === 'PROXIMO' || t === 'AVANCAR';
+      });
+      if (!btnProx) return;
+      const r = btnProx.getBoundingClientRect();
+      if (r.bottom > window.innerHeight - 10 || r.top < 0) {
+        rolarParaBotaoProximo();
+      }
+    }, 450);
   }
 
   async function executarFluxoAutoInicioTela1() {
@@ -573,7 +581,11 @@
     if (!input) return false;
     const strVal = String(value ?? '');
     try {
-      input.focus();
+      try {
+        input.focus({ preventScroll: true });
+      } catch (_) {
+        input.focus();
+      }
       const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, 'value');
       if (desc && typeof desc.set === 'function') {
@@ -1325,52 +1337,79 @@
     const dados = ehDestinatario ? currentPayload.destinatario : currentPayload.remetente;
     const titulo = ehDestinatario ? 'Destinatário' : 'Remetente';
     let ok = 0;
+
+    // Preenche apenas se o campo ainda estiver vazio ou divergente (evita repassar campos já OK e puxar o scroll pro topo)
+    const fillIfNeeded = (input, targetVal, digitsOnlyMode = false) => {
+      if (!input || !targetVal) return false;
+      const atual = digitsOnlyMode ? onlyDigits(input.value) : norm(input.value);
+      const esp = digitsOnlyMode ? onlyDigits(targetVal) : norm(targetVal);
+      if (atual && esp && atual === esp) return false;
+      return setNativeInputValue(input, targetVal);
+    };
+
     try {
       setFeedback(`⏳ Preenchendo ${titulo}...`, '#38bdf8');
 
       const inpNum = findInputByLabel(['NUMERO']);
-      if (inpNum && dados.numero && setNativeInputValue(inpNum, dados.numero)) ok++;
+      if (fillIfNeeded(inpNum, dados.numero)) ok++;
 
       const inpCnpj = findInputByLabel(['CPF OU CNPJ', 'CNPJ']);
       if (inpCnpj && dados.cnpj) {
-        setNativeInputValue(inpCnpj, dados.cnpj);
-        ok++;
-        const inpIe = await waitFor(() => findInputByLabel(['INSCRICAO ESTADUAL']), 2500, 150);
-        if (inpIe && dados.ie && setNativeInputValue(inpIe, dados.ie)) ok++;
+        const preencheuCnpj = fillIfNeeded(inpCnpj, dados.cnpj, true);
+        if (preencheuCnpj) ok++;
+        let inpIe = findInputByLabel(['INSCRICAO ESTADUAL']);
+        if (!inpIe && dados.ie) {
+          inpIe = await waitFor(() => findInputByLabel(['INSCRICAO ESTADUAL']), 1800, 80);
+        }
+        if (fillIfNeeded(inpIe, dados.ie)) ok++;
       }
 
       const inpRazao = findInputByLabel(['RAZAO SOCIAL', 'NOME COMPLETO OU RAZAO SOCIAL']);
-      if (inpRazao && dados.razaoSocial && setNativeInputValue(inpRazao, dados.razaoSocial)) ok++;
+      if (fillIfNeeded(inpRazao, dados.razaoSocial)) ok++;
 
       const emailInputs = findAllInputsByLabel('E-MAIL');
       const inpEmailPrincipal = emailInputs.find((i) => !norm(i.parentElement?.innerText || '').includes('CONFIRMAR')) || findInputByLabel(['E-MAIL']);
-      if (inpEmailPrincipal && dados.email && setNativeInputValue(inpEmailPrincipal, dados.email)) ok++;
+      if (fillIfNeeded(inpEmailPrincipal, dados.email)) ok++;
 
       const inpTel = findInputByLabel(['TELEFONE']);
-      if (inpTel && dados.telefone && setNativeInputValue(inpTel, dados.telefone)) ok++;
+      if (fillIfNeeded(inpTel, dados.telefone, true)) ok++;
 
       if (ehDestinatario) {
-        if (clickRadioInSection('CLIENTE CORRENTISTA', 'SIM')) ok++;
-        await sleep(200);
+        if (!isRadioCheckedInSection('CLIENTE CORRENTISTA', 'SIM')) {
+          if (clickRadioInSection('CLIENTE CORRENTISTA', 'SIM')) ok++;
+        }
         const emailConf = dados.email || currentPayload.remetente.email || 'vcp-clh@corp.ds.fedex.com';
-        const allEmails = findAllInputsByLabel('E-MAIL');
-        const confirmEmails = allEmails.filter((inp) => inp !== inpEmailPrincipal);
-        if (confirmEmails.length >= 2) {
-          if (setNativeInputValue(confirmEmails[0], emailConf)) ok++;
-          if (setNativeInputValue(confirmEmails[1], emailConf)) ok++;
-        } else {
-          const inpConf1 = findInputByLabel(['DIGITE O E-MAIL DE CONTATO']);
-          const inpConf2 = findInputByLabel(['CONFIRMAR E-MAIL', 'DIGITE O E-MAIL DE NOVO']);
-          if (inpConf1 && setNativeInputValue(inpConf1, emailConf)) ok++;
-          if (inpConf2 && setNativeInputValue(inpConf2, emailConf)) ok++;
+        // Aguarda de forma inteligente os 2 campos de confirmação de e-mail aparecerem no DOM (sem sleep fixo lento)
+        const confirmPair = await waitFor(() => {
+          const allEmails = findAllInputsByLabel('E-MAIL').filter((inp) => inp !== inpEmailPrincipal);
+          if (allEmails.length >= 2) return [allEmails[0], allEmails[1]];
+          const c1 = findInputByLabel(['DIGITE O E-MAIL DE CONTATO']);
+          const c2 = findInputByLabel(['CONFIRMAR E-MAIL', 'DIGITE O E-MAIL DE NOVO']);
+          if (c1 && c2) return [c1, c2];
+          return null;
+        }, 1600, 80);
+
+        if (confirmPair) {
+          if (fillIfNeeded(confirmPair[0], emailConf)) ok++;
+          if (fillIfNeeded(confirmPair[1], emailConf)) ok++;
         }
       }
 
+      // Solta o foco do último input imediatamente para evitar que o navegador/Angular puxe o scroll de volta para cima
+      try {
+        if (document.activeElement && typeof document.activeElement.blur === 'function') {
+          document.activeElement.blur();
+        }
+      } catch (_) {}
+
+      const estadoFinal = analisarEstadoPessoa(ehDestinatario);
       setFeedback(
-        ok > 0 ? `✓ ${titulo} preenchido (${ok} campos)!` : `⚠️ Nenhum campo editável detectado.`,
-        ok > 0 ? '#4ade80' : '#fbbf24'
+        (ok > 0 || estadoFinal.pronto) ? `✓ ${titulo} preenchido!` : `⚠️ Nenhum campo editável detectado.`,
+        (ok > 0 || estadoFinal.pronto) ? '#4ade80' : '#fbbf24'
       );
-      if (ok > 0) setTimeout(() => garantirRolagemProximoSemVoltarFoco(ehDestinatario ? 3 : 2), 220);
+      if (ok > 0 || estadoFinal.pronto) {
+        setTimeout(() => garantirRolagemProximoSemVoltarFoco(ehDestinatario ? 3 : 2), 120);
+      }
     } finally {
       isFilling = false;
     }
@@ -1742,7 +1781,7 @@
 
     hud.innerHTML = `
       <div id="fedex-gol-header" style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:move;user-select:none;flex-shrink:0;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.2 • ${escHtml(titleDestino)}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.3 • ${escHtml(titleDestino)}</span>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           <button type="button" id="fedex-gol-min" title="Minimizar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">${isMinimized ? '+' : '—'}</button>
           <button type="button" id="fedex-gol-close" title="Fechar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">✕</button>
