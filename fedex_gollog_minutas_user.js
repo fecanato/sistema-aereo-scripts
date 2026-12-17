@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Painel Inteligente GOLLOG
 // @namespace    https://fedex.aereo.gestao.minutas
-// @version      13.3
+// @version      13.4
 // @description  Copiloto GOLLOG semiautomático: marca Categoria/DVS/Remessa sozinho, seleciona Retirada GOLLOG e Embalagem Saco automaticamente e fecha a aba após validação Gemini.
 // @author       Sistema Aéreo FedEx
 // @match        https://servicos.gollog.com.br/*
@@ -27,7 +27,7 @@
   // 1. PONTE NETLIFY (Gestão de Minutas -> Tampermonkey)
   // =========================================================================
   if (HOST.includes('netlify.app')) {
-    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.3 conectada!');
+    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.4 conectada!');
 
     let lastSyncedTs = 0;
 
@@ -351,21 +351,19 @@
     return rolarParaBotaoAcao(['FINALIZAR', 'FINALIZAR PEDIDO']);
   }
 
-  let _scrollGuardTimer = null;
+  let _scrollGuardCleanup = null;
   function garantirRolagemProximoSemVoltarFoco(etapaEsperada) {
-    if (_scrollGuardTimer) {
-      clearTimeout(_scrollGuardTimer);
-      _scrollGuardTimer = null;
+    if (typeof _scrollGuardCleanup === 'function') {
+      _scrollGuardCleanup();
+      _scrollGuardCleanup = null;
     }
     try {
       if (document.activeElement && typeof document.activeElement.blur === 'function') {
         document.activeElement.blur();
       }
     } catch (_) {}
-    rolarParaBotaoProximo();
-    // Verificação única pós-render caso o botão PRÓXIMO ainda esteja abaixo da dobra
-    _scrollGuardTimer = setTimeout(() => {
-      _scrollGuardTimer = null;
+
+    const focarAreaProximo = (instant = false) => {
       if (lastAutoStep !== etapaEsperada || activeTab !== etapaEsperada) return;
       const btns = getPageElementsExcludingHud('button, a, [role="button"]');
       const btnProx = btns.find((el) => {
@@ -373,11 +371,40 @@
         return t === 'PROXIMO' || t === 'AVANCAR';
       });
       if (!btnProx) return;
-      const r = btnProx.getBoundingClientRect();
-      if (r.bottom > window.innerHeight - 10 || r.top < 0) {
-        rolarParaBotaoProximo();
+      const rect = btnProx.getBoundingClientRect();
+      const alvoTop = Math.max(0, window.scrollY + rect.bottom - window.innerHeight + 70);
+      window.scrollTo({ top: alvoTop, behavior: instant ? 'instant' : 'smooth' });
+    };
+
+    focarAreaProximo(false);
+
+    // Escudo temporário (1.8s) contra autofocus tardio do Angular no campo NÚMERO:
+    // se o Angular focar um input sem clique do usuário, solta o foco e mantém a tela no botão PRÓXIMO sem sobe-e-desce
+    let userInteracting = false;
+    const onUserInteract = () => {
+      userInteracting = true;
+      cleanup();
+    };
+    const onFocusIn = (ev) => {
+      if (userInteracting || lastAutoStep !== etapaEsperada || activeTab !== etapaEsperada) return;
+      const tgt = ev.target;
+      if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA') && !tgt.closest('#fedex-gollog-hud')) {
+        try { tgt.blur(); } catch (_) {}
+        requestAnimationFrame(() => focarAreaProximo(true));
       }
-    }, 450);
+    };
+    const endTimer = setTimeout(() => cleanup(), 1800);
+    const cleanup = () => {
+      clearTimeout(endTimer);
+      document.removeEventListener('pointerdown', onUserInteract, true);
+      document.removeEventListener('keydown', onUserInteract, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      if (_scrollGuardCleanup === cleanup) _scrollGuardCleanup = null;
+    };
+    _scrollGuardCleanup = cleanup;
+    document.addEventListener('pointerdown', onUserInteract, true);
+    document.addEventListener('keydown', onUserInteract, true);
+    document.addEventListener('focusin', onFocusIn, true);
   }
 
   async function executarFluxoAutoInicioTela1() {
@@ -1781,7 +1808,7 @@
 
     hud.innerHTML = `
       <div id="fedex-gol-header" style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:move;user-select:none;flex-shrink:0;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.3 • ${escHtml(titleDestino)}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.4 • ${escHtml(titleDestino)}</span>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           <button type="button" id="fedex-gol-min" title="Minimizar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">${isMinimized ? '+' : '—'}</button>
           <button type="button" id="fedex-gol-close" title="Fechar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">✕</button>
