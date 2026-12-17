@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.10
+// @version      13.11
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -1728,9 +1728,8 @@
     }, true);
   }
 
-  function hasPowerAppsSaveSuccessBanner() {
+  function hasPowerAppsSaveErrorBanner() {
     const docs = getAllAccessibleDocuments();
-    let foundSuccess = false;
     for (const d of docs) {
       let bodyText = '';
       try {
@@ -1742,16 +1741,29 @@
         bodyText.includes('CAMPOS COM PROBLEMAS') ||
         bodyText.includes('ERRO AO SALVAR')
       ) {
-        return false;
+        return true;
       }
+    }
+    return false;
+  }
+
+  function hasPowerAppsSaveSuccessBanner() {
+    if (hasPowerAppsSaveErrorBanner()) return false;
+    const docs = getAllAccessibleDocuments();
+    for (const d of docs) {
+      let bodyText = '';
+      try {
+        bodyText = normalizeText((d.body && (d.body.innerText || d.body.textContent)) || '');
+      } catch (e) {}
+      if (!bodyText) continue;
       if (
         bodyText.includes('REGISTROS SALVOS COM SUCESSO') ||
         bodyText.includes('AWB CADASTRADO COM SUCESSO')
       ) {
-        foundSuccess = true;
+        return true;
       }
     }
-    return foundSuccess;
+    return false;
   }
 
   async function triggerCloseTabAfterSaveSuccess() {
@@ -1802,14 +1814,40 @@
   function startWatchSaveSuccessBanner() {
     salvarClickedAt = Date.now();
     closeTabScheduled = false;
+    const sawFormAtClick = Boolean(findPowerAppsFormDocument());
+    const hadBannerAtClick = hasPowerAppsSaveSuccessBanner();
+    let returnedHomeSince = 0;
+
     if (saveSuccessWatcherTimer) clearInterval(saveSuccessWatcherTimer);
     saveSuccessWatcherTimer = setInterval(() => {
-      if (closeTabScheduled || (Date.now() - salvarClickedAt) > 45000) {
+      const elapsed = Date.now() - salvarClickedAt;
+      if (closeTabScheduled || elapsed > 45000) {
         clearInterval(saveSuccessWatcherTimer);
         saveSuccessWatcherTimer = null;
         return;
       }
-      if (hasPowerAppsSaveSuccessBanner()) {
+      if (elapsed < 1200) return;
+      if (hasPowerAppsSaveErrorBanner()) return;
+
+      const formStillOpen = Boolean(findPowerAppsFormDocument());
+      if (sawFormAtClick) {
+        // Só confirma quando o formulário REALMENTE fechar e voltar para a tela inicial (Cadastrar AWB)
+        if (!formStillOpen && Boolean(findCadastrarAwbControl())) {
+          if (!returnedHomeSince) {
+            returnedHomeSince = Date.now();
+            return;
+          }
+          if ((Date.now() - returnedHomeSince) >= 500) {
+            triggerCloseTabAfterSaveSuccess();
+          }
+        } else {
+          returnedHomeSince = 0;
+        }
+        return;
+      }
+
+      // Se este frame não tem o formulário (ex.: window.top com iframe), ignora banner antigo de itens anteriores
+      if (!hadBannerAtClick && hasPowerAppsSaveSuccessBanner() && !formStillOpen && elapsed >= 1500) {
         triggerCloseTabAfterSaveSuccess();
       }
     }, 350);
@@ -1902,7 +1940,7 @@
       updateHudStatus('✅ Fila de Pré-Alertas finalizada! Fechando aba...', '#34d399');
       setTimeout(() => {
         try { window.close(); } catch (e) {}
-      }, 450);
+      }, 1200);
     }
   });
 
@@ -1936,7 +1974,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.10 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.11 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
