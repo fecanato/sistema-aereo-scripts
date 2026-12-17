@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.9
+// @version      13.10
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -43,6 +43,8 @@
   let saveSuccessWatcherTimer = null;
   let closeTabScheduled = false;
   let cloudSyncDonePromise = null;
+  let activeBatchMeta = null;
+  let batchReloadScheduled = false;
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -166,7 +168,23 @@
         const parsed = sanitizePayloadIata(JSON.parse(jsonStr));
         if (parsed && parsed.blockId) {
           saveLocalPayload(parsed);
+          try {
+            if (window.history && typeof window.history.replaceState === 'function') {
+              window.history.replaceState(null, '', window.location.pathname + window.location.search);
+            }
+          } catch (e) {}
         }
+      }
+    } catch (e) {}
+  }
+
+  function clearActivePayloadStorage() {
+    currentPayload = null;
+    try { localStorage.removeItem('fedex_pa_active_payload'); } catch (e) {}
+    try { if (typeof GM_setValue === 'function') GM_setValue('fedex_pa_active_payload', ''); } catch (e) {}
+    try {
+      if (IS_TOP_WINDOW && window.location.hash && window.location.hash.includes('fedex_pa=') && window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
       }
     } catch (e) {}
   }
@@ -175,6 +193,18 @@
     if (!p || !p.blockId) return;
     p = sanitizePayloadIata(p);
     currentPayload = p;
+    if (p.batchMode) {
+      activeBatchMeta = {
+        blockId: p.blockId,
+        blockLabel: p.blockLabel || p.destino,
+        batchId: p.batchId || '',
+        batchSeq: p.batchSeq || 0,
+        timestamp: p.timestamp || Date.now(),
+        opId: p.opId || ''
+      };
+    } else {
+      activeBatchMeta = null;
+    }
     try { localStorage.setItem('fedex_pa_active_payload', JSON.stringify(p)); } catch (e) {}
     try { if (typeof GM_setValue === 'function') GM_setValue('fedex_pa_active_payload', JSON.stringify(p)); } catch (e) {}
   }
@@ -245,6 +275,66 @@
     }], jwtForCloud);
 
     updateHudStatus('✅ SALVO! Status atualizado p/ Pré-Alerta Concluído no Controle Operacional.', '#10b981');
+  }
+
+  async function notifyBatchItemFailedAndReload(payload, auditRes, errMsg = '') {
+    if (!payload || !payload.batchMode) return;
+    if (batchReloadScheduled) return;
+    batchReloadScheduled = true;
+
+    const failReport = {
+      blockId: payload.blockId,
+      blockLabel: payload.blockLabel || payload.destino,
+      batchId: payload.batchId || (activeBatchMeta && activeBatchMeta.batchId) || '',
+      batchSeq: payload.batchSeq || (activeBatchMeta && activeBatchMeta.batchSeq) || 0,
+      timestamp: payload.timestamp || Date.now(),
+      opId: payload.opId || '',
+      passed: auditRes ? Number(auditRes.passed || 0) : 0,
+      total: auditRes ? Number(auditRes.total || 13) : 13,
+      failed: auditRes && Array.isArray(auditRes.failed) ? auditRes.failed : [],
+      errorMessage: String(errMsg || ''),
+      failedAt: Date.now()
+    };
+
+    if (!IS_TOP_WINDOW) {
+      try {
+        window.top.postMessage({ type: 'FEDEX_PA_BATCH_FAIL_TO_TOP', payload: failReport, authJwt: payload.authJwt || '' }, '*');
+      } catch (e) {}
+      return;
+    }
+
+    const jwtForCloud = payload.authJwt || (currentPayload && currentPayload.authJwt) || '';
+    clearActivePayloadStorage();
+    activeBatchMeta = null;
+
+    updateHudStatus('❌ Falha na validação! Atualizando página para o próximo destino...', '#f87171');
+
+    try {
+      if (window.opener) {
+        window.opener.postMessage({ type: 'PREALERTA_BATCH_ITEM_FAILED', payload: failReport }, '*');
+      }
+      if (window.top && window.top.opener && window.top.opener !== window.opener) {
+        window.top.opener.postMessage({ type: 'PREALERTA_BATCH_ITEM_FAILED', payload: failReport }, '*');
+      }
+    } catch (e) {}
+
+    try {
+      await Promise.race([
+        cloudRequest('POST', `${SUPABASE_URL}?on_conflict=id`, [{
+          id: QUEUE_ROW_ID,
+          destino: failReport.blockId,
+          cia: payload.cia || 'TAM',
+          operador: 'POWERAPPS_TAMPERMONKEY',
+          status: 'FALHOU',
+          operacao: failReport.opId || 'ATIVA',
+          dados: failReport
+        }], jwtForCloud),
+        sleep(1500)
+      ]);
+    } catch (e) {}
+
+    await sleep(350);
+    try { window.top.location.reload(); } catch (e) { window.location.reload(); }
   }
 
   function getAllAccessibleDocuments(rootDoc = document) {
@@ -1472,16 +1562,26 @@
         updateHudAudit({ ...auditRes, autoSaving: true });
         const clicked = await triggerAutoClickSalvar(doc, lastAutoFilledBlockKey);
         if (!clicked) {
-          updateHudAudit({ ...auditRes, autoSaving: false });
+          if (p.batchMode) {
+            await notifyBatchItemFailedAndReload(p, auditRes, 'Botão SALVAR não localizado na tela após validação.');
+          } else {
+            updateHudAudit({ ...auditRes, autoSaving: false });
+          }
         }
       } else {
         setSaveButtonLock(doc, true, 'Botão SALVAR bloqueado: auditoria detectou divergência. Clique em Refazer Preenchimento.');
         updateHudAudit(auditRes);
+        if (p.batchMode) {
+          await notifyBatchItemFailedAndReload(p, auditRes, '');
+        }
       }
       return true;
     } catch (err) {
       setSaveButtonLock(doc, true, 'Botão SALVAR bloqueado devido a erro no preenchimento.');
       updateHudStatus('⚠️ Erro parcial ao preencher: ' + (err.message || err), '#ef4444', true);
+      if (p && p.batchMode) {
+        await notifyBatchItemFailedAndReload(p, null, String((err && err.message) || err || 'Erro no preenchimento'));
+      }
       return false;
     } finally {
       fillInProgress = false;
@@ -1665,12 +1765,36 @@
       try { window.top.postMessage({ type: 'FEDEX_PA_SAVE_SUCCESS_CONFIRMED' }, '*'); } catch (e) {}
       return;
     }
-    updateHudStatus('✅ AWB cadastrado com sucesso! Fechando aba...', '#34d399');
     try {
       if (cloudSyncDonePromise) {
         await Promise.race([cloudSyncDonePromise, sleep(2500)]);
       }
     } catch (e) {}
+
+    if (activeBatchMeta) {
+      const confirmedBatch = { ...activeBatchMeta, completedAt: Date.now() };
+      clearActivePayloadStorage();
+      activeBatchMeta = null;
+      lastAutoFilledBlockKey = '';
+      lastAutoClickedCadastrarKey = '';
+      lastAutoSavedBlockKey = '';
+      saveButtonLocked = false;
+      closeTabScheduled = false;
+      batchReloadScheduled = false;
+      cadastrarReadySinceTs = 0;
+      updateHudStatus(`✅ ${confirmedBatch.blockLabel || confirmedBatch.blockId} salvo! Aguardando próximo destino...`, '#34d399');
+      try {
+        if (window.opener) {
+          window.opener.postMessage({ type: 'PREALERTA_BATCH_ITEM_CONFIRMED', payload: confirmedBatch }, '*');
+        }
+        if (window.top && window.top.opener && window.top.opener !== window.opener) {
+          window.top.opener.postMessage({ type: 'PREALERTA_BATCH_ITEM_CONFIRMED', payload: confirmedBatch }, '*');
+        }
+      } catch (e) {}
+      return;
+    }
+
+    updateHudStatus('✅ AWB cadastrado com sucesso! Fechando aba...', '#34d399');
     await sleep(650);
     try { window.close(); } catch (e) {}
   }
@@ -1727,8 +1851,73 @@
       startWatchSaveSuccessBanner();
     } else if (data.type === 'FEDEX_PA_SAVE_SUCCESS_CONFIRMED' && IS_TOP_WINDOW) {
       triggerCloseTabAfterSaveSuccess();
+    } else if (data.type === 'FEDEX_PA_BATCH_FAIL_TO_TOP' && IS_TOP_WINDOW && data.payload) {
+      const f = data.payload;
+      notifyBatchItemFailedAndReload(
+        {
+          blockId: f.blockId,
+          blockLabel: f.blockLabel,
+          batchMode: true,
+          batchId: f.batchId,
+          batchSeq: f.batchSeq,
+          timestamp: f.timestamp,
+          opId: f.opId,
+          authJwt: data.authJwt || ''
+        },
+        { passed: f.passed, total: f.total, failed: f.failed },
+        f.errorMessage || ''
+      );
+    } else if (data.type === 'FEDEX_PA_BATCH_NEXT' && IS_TOP_WINDOW && data.payload && data.payload.blockId) {
+      const nextP = sanitizePayloadIata(data.payload);
+      saveLocalPayload(nextP);
+      lastAutoFilledBlockKey = '';
+      lastAutoClickedCadastrarKey = '';
+      lastAutoSavedBlockKey = '';
+      saveButtonLocked = false;
+      closeTabScheduled = false;
+      batchReloadScheduled = false;
+      cadastrarReadySinceTs = 0;
+      renderOrUpdateHud(nextP);
+      updateHudStatus(`🚀 Fila em massa: iniciando ${nextP.blockLabel || nextP.destino}...`, '#38bdf8');
+      try {
+        if (window.opener) {
+          window.opener.postMessage({
+            type: 'FEDEX_PA_BATCH_ACK',
+            payload: { blockId: nextP.blockId, batchId: nextP.batchId || '', batchSeq: nextP.batchSeq || 0 }
+          }, '*');
+        }
+      } catch (e) {}
+      broadcastToChildIframes({ type: 'FEDEX_PA_SYNC_PAYLOAD', payload: nextP });
+      setTimeout(() => initLoop(), 180);
+    } else if (data.type === 'FEDEX_PA_BATCH_RELOAD' && IS_TOP_WINDOW) {
+      clearActivePayloadStorage();
+      activeBatchMeta = null;
+      updateHudStatus('🔄 Recarregando Power Apps para o próximo destino...', '#f59e0b');
+      setTimeout(() => {
+        try { window.top.location.reload(); } catch (e) { window.location.reload(); }
+      }, 200);
+    } else if (data.type === 'FEDEX_PA_BATCH_CLOSE_TAB' && IS_TOP_WINDOW) {
+      clearActivePayloadStorage();
+      activeBatchMeta = null;
+      updateHudStatus('✅ Fila de Pré-Alertas finalizada! Fechando aba...', '#34d399');
+      setTimeout(() => {
+        try { window.close(); } catch (e) {}
+      }, 450);
     }
   });
+
+  // Avisa o Controle Operacional assim que a aba do Power Apps terminar de carregar/recarregar
+  if (IS_TOP_WINDOW && window.opener) {
+    const pingOpenerReady = () => {
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage({ type: 'FEDEX_PA_TAB_READY', ts: Date.now() }, '*');
+        }
+      } catch (e) {}
+    };
+    setTimeout(pingOpenerReady, 600);
+    setTimeout(pingOpenerReady, 1800);
+  }
 
   function renderOrUpdateHud(rawP) {
     if (!rawP || !IS_TOP_WINDOW) return;
@@ -1747,7 +1936,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.9 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.10 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
