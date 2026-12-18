@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.13
+// @version      13.14
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -605,7 +605,7 @@
 
         if (!isElementVisibleOnScreen(doc, el)) continue;
         const r = el.getBoundingClientRect();
-        if (r.width >= 36 && r.height >= 12 && r.width <= 680 && r.height <= 360) {
+        if (r.width >= 36 && r.height >= 12 && r.width <= 1200 && r.height <= 650) {
           const area = r.width * r.height;
           if (area < bestArea) {
             bestArea = area;
@@ -625,19 +625,26 @@
       }
 
       // 2) Fallback visual para cards de imagem no Power Apps (3 botões lado a lado: Cadastrar | Editar | Relatório)
+      const vwDoc = (doc.defaultView && doc.defaultView.innerWidth) || window.innerWidth || 1280;
+      const vhDoc = (doc.defaultView && doc.defaultView.innerHeight) || window.innerHeight || 720;
+      const maxCardW = Math.max(950, vwDoc * 0.42);
+      const maxCardH = Math.max(550, vhDoc * 0.55);
       const imgOrBtns = Array.from(doc.querySelectorAll('img, button, [role="button"], .appmagic-image, [data-control-name]')).filter(el => {
         if (!isElementVisibleOnScreen(doc, el)) return false;
         const r = el.getBoundingClientRect();
-        return r.width >= 100 && r.width <= 420 && r.height >= 60 && r.height <= 260 && r.top > 120;
+        return r.width >= 80 && r.width <= maxCardW && r.height >= 50 && r.height <= maxCardH && r.top > 80;
       });
       if (imgOrBtns.length >= 3) {
         for (let i = 0; i < imgOrBtns.length; i++) {
           const r0 = imgOrBtns[i].getBoundingClientRect();
+          const tolTop = Math.max(60, r0.height * 0.25);
+          const tolW = Math.max(80, r0.width * 0.22);
+          const tolH = Math.max(70, r0.height * 0.25);
           const rowGroup = imgOrBtns.filter(other => {
             const ro = other.getBoundingClientRect();
-            return Math.abs(ro.top - r0.top) <= 45 &&
-              Math.abs(ro.width - r0.width) <= 65 &&
-              Math.abs(ro.height - r0.height) <= 55;
+            return Math.abs(ro.top - r0.top) <= tolTop &&
+              Math.abs(ro.width - r0.width) <= tolW &&
+              Math.abs(ro.height - r0.height) <= tolH;
           });
           // Deduplica elementos aninhados na mesma coordenada horizontal
           const distinctCols = [];
@@ -2043,7 +2050,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.13 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.14 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
