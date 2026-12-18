@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.12
+// @version      13.13
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -525,7 +525,9 @@
       if (r.width < 20 || r.height < 12 || r.top <= 0) continue;
       const dy = r.top - lRect.top;
       const dx = Math.abs(r.left - lRect.left);
-      if (dy >= 4 && dy <= 160 && dx <= 240) {
+      const maxDy = Math.max(220, (lRect.height || 24) * 6);
+      const maxDx = Math.max(320, (lRect.width || 120) * 2);
+      if (dy >= 4 && dy <= maxDy && dx <= maxDx) {
         const score = dy * 2 + dx;
         if (score < bestScore) {
           bestScore = score;
@@ -1158,28 +1160,88 @@
   // 4. AUDITORIA RÁPIDA PÓS-PREENCHIMENTO (VALIDAÇÃO DOS 13 CAMPOS NA TELA)
   // ============================================================================
   function readClassicDropdownValue(doc, labelCandidates) {
-    let triggerEl = findControlBelowLabel(
-      doc,
-      labelCandidates,
-      '.appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"][aria-haspopup], select'
-    );
-    if (!triggerEl) {
-      const lRect = findLabelRect(doc, labelCandidates);
-      if (lRect) {
-        const probeX = lRect.left + Math.min(Math.max(lRect.width / 2, 45), 90);
-        const probeY = lRect.bottom + 24;
-        const hit = doc.elementFromPoint(probeX, probeY);
-        if (hit) {
-          triggerEl = hit.closest('.appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"]') || hit;
+    const labelNorms = (labelCandidates || []).map(normalizeText);
+    const cleanVal = (raw) => {
+      const s = String(raw || '').replace(/\s+/g, ' ').trim();
+      if (!s) return '';
+      const norm = normalizeText(s);
+      if (labelNorms.includes(norm)) return '';
+      return s;
+    };
+    const extractText = (el) => {
+      if (!el) return '';
+      if (el.tagName === 'SELECT') {
+        const opt = el.options && el.options[el.selectedIndex];
+        return cleanVal(opt ? opt.textContent : el.value);
+      }
+      const lblNode = el.querySelector && el.querySelector('.appmagic-dropdownLabelText, .appmagic-dropdownLabel, .appmagic-dropdownLabelText-selected');
+      if (lblNode) {
+        const t = cleanVal(lblNode.textContent);
+        if (t) return t;
+      }
+      const direct = cleanVal(el.textContent || el.value);
+      if (direct) return direct;
+      const box = el.closest && el.closest('.appmagic-dropdown, [data-control-name], [role="combobox"], [role="listbox"]');
+      if (box && box !== el) {
+        const boxLbl = box.querySelector && box.querySelector('.appmagic-dropdownLabelText, .appmagic-dropdownLabel');
+        if (boxLbl) {
+          const t = cleanVal(boxLbl.textContent);
+          if (t) return t;
+        }
+        const boxInp = box.querySelector && box.querySelector('input');
+        if (boxInp && boxInp.value) {
+          const t = cleanVal(boxInp.value);
+          if (t) return t;
+        }
+        const boxTxt = cleanVal(box.textContent);
+        if (boxTxt) return boxTxt;
+      }
+      const aria = cleanVal(el.getAttribute && (el.getAttribute('aria-valuetext') || el.getAttribute('title')));
+      if (aria) return aria;
+      return '';
+    };
+
+    const lRect = findLabelRect(doc, labelCandidates);
+    if (lRect) {
+      const selector = '.appmagic-dropdownLabelText, .appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"][aria-haspopup], select';
+      const maxDy = Math.max(220, (lRect.height || 24) * 6);
+      const maxDx = Math.max(320, (lRect.width || 120) * 2);
+      const scored = [];
+      for (const ctrl of Array.from(doc.querySelectorAll(selector))) {
+        const r = ctrl.getBoundingClientRect();
+        if (r.width < 12 || r.height < 10 || r.top <= 0) continue;
+        const dy = r.top - lRect.top;
+        const dx = Math.abs(r.left - lRect.left);
+        if (dy >= 4 && dy <= maxDy && dx <= maxDx) {
+          scored.push({ ctrl, score: dy * 2 + dx });
+        }
+      }
+      scored.sort((a, b) => a.score - b.score);
+      for (const item of scored) {
+        const val = extractText(item.ctrl);
+        if (val) return val;
+      }
+
+      // Fallback espacial em múltiplos pontos (suporta telas ultrawide / zoom alto no Edge e Chrome)
+      const xOffsets = [Math.min(Math.max(lRect.width / 2, 45), 110), 40, 150];
+      const yOffsets = [22, 42, 66, 92];
+      for (const dyOff of yOffsets) {
+        for (const dxOff of xOffsets) {
+          const hit = doc.elementFromPoint(lRect.left + dxOff, lRect.bottom + dyOff);
+          if (!hit) continue;
+          const target = hit.closest('.appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"], [data-control-name]') || hit;
+          const val = extractText(target);
+          if (val) return val;
         }
       }
     }
-    if (!triggerEl) return '';
-    if (triggerEl.tagName === 'SELECT') {
-      const opt = triggerEl.options && triggerEl.options[triggerEl.selectedIndex];
-      return String(opt ? opt.textContent : triggerEl.value || '').trim();
-    }
-    return String(triggerEl.textContent || triggerEl.value || '').trim();
+
+    const fallbackEl = findControlBelowLabel(
+      doc,
+      labelCandidates,
+      '.appmagic-dropdownLabelText, .appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"][aria-haspopup], select'
+    );
+    return extractText(fallbackEl);
   }
 
   function isColoredChipBackground(bg) {
@@ -1981,7 +2043,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.12 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.13 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
