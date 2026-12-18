@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.11
+// @version      13.12
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -44,6 +44,7 @@
   let closeTabScheduled = false;
   let cloudSyncDonePromise = null;
   let activeBatchMeta = null;
+  let isBatchSession = false;
   let batchReloadScheduled = false;
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -194,6 +195,7 @@
     p = sanitizePayloadIata(p);
     currentPayload = p;
     if (p.batchMode) {
+      isBatchSession = true;
       activeBatchMeta = {
         blockId: p.blockId,
         blockLabel: p.blockLabel || p.destino,
@@ -1783,7 +1785,12 @@
       }
     } catch (e) {}
 
-    if (activeBatchMeta) {
+    if (isBatchSession || activeBatchMeta) {
+      if (!activeBatchMeta) {
+        // Confirmação duplicada do mesmo item em modo em massa: nunca fechar a aba sozinho!
+        closeTabScheduled = false;
+        return;
+      }
       const confirmedBatch = { ...activeBatchMeta, completedAt: Date.now() };
       clearActivePayloadStorage();
       activeBatchMeta = null;
@@ -1974,7 +1981,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.11 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.12 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
@@ -2103,6 +2110,17 @@
       if (p && p.blockId) {
         p = sanitizePayloadIata(p);
         currentPayload = p;
+        if (p.batchMode && !activeBatchMeta) {
+          isBatchSession = true;
+          activeBatchMeta = {
+            blockId: p.blockId,
+            blockLabel: p.blockLabel || p.destino,
+            batchId: p.batchId || '',
+            batchSeq: p.batchSeq || 0,
+            timestamp: p.timestamp || Date.now(),
+            opId: p.opId || ''
+          };
+        }
         if (IS_TOP_WINDOW) {
           renderOrUpdateHud(p);
           broadcastToChildIframes({ type: 'FEDEX_PA_SYNC_PAYLOAD', payload: p });
