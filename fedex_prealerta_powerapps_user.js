@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.14
+// @version      13.15
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps e executa auditoria imediata de validação no painel.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -500,8 +500,9 @@
       const rawTxt = normalizeText(el.textContent || '').replace(/^\*\s*/, '').trim();
       if (!rawTxt || rawTxt.length > 35) continue;
       if (norms.includes(rawTxt)) {
+        if (!isElementVisibleOnScreen(doc, el)) continue;
         const rect = el.getBoundingClientRect();
-        if (rect.width >= 10 && rect.width <= 600 && rect.height >= 8 && rect.height <= 120 && rect.top >= 0) {
+        if (rect.width >= 10 && rect.width <= 800 && rect.height >= 8 && rect.height <= 140 && rect.top >= 0) {
           const area = rect.width * rect.height;
           if (area < bestArea) {
             bestArea = area;
@@ -514,6 +515,14 @@
   }
 
   function findControlBelowLabel(doc, labelCandidates, selector) {
+    // 0) Tenta primeiro o elemento exato que acabou de ser manipulado por selectClassicDropdown
+    const ddMapKey = (labelCandidates || []).map(normalizeText).join('|');
+    const knownEl = ddMapKey ? lastMatchedDropdownElByKey.get(ddMapKey) : null;
+    if (knownEl && doc.contains(knownEl)) {
+      const knownVal = extractText(knownEl);
+      if (knownVal) return knownVal;
+    }
+
     const lRect = findLabelRect(doc, labelCandidates);
     if (!lRect) return null;
     const controls = Array.from(doc.querySelectorAll(selector));
@@ -942,6 +951,7 @@
   // ============================================================================
   // 2. SELEÇÃO DE DROPDOWNS CLÁSSICOS (CIA, SERVIÇO, Prefixo CIA, TIPO)
   // ============================================================================
+  const lastMatchedDropdownElByKey = new Map();
   async function selectClassicDropdown(doc, labelCandidates, targetValue, fallbackCurrentTexts = []) {
     if (!targetValue) return false;
     const targetNorm = normalizeText(targetValue);
@@ -981,6 +991,8 @@
     }
 
     if (!triggerEl) return false;
+    const ddMapKey = (labelCandidates || []).map(normalizeText).join('|');
+    if (ddMapKey) lastMatchedDropdownElByKey.set(ddMapKey, triggerEl);
 
     const currentTxt = normalizeText(triggerEl.textContent || '');
     if (currentTxt === targetNorm) return true;
@@ -1063,15 +1075,15 @@
     const targetNorm = normalizeText(targetValue);
 
     // 1. Clica dentro da caixa de ORIGEM / DESTINO para ativar o <input> pontilhado
-    const centerX = boxRect.left + 55;
+    const centerX = boxRect.left + Math.min(Math.max(55, boxRect.width * 0.25), boxRect.width - 40);
     const centerY = boxRect.top + boxRect.height / 2;
-    const chevronX = boxRect.right - 22;
+    const chevronX = boxRect.right - Math.min(34, Math.max(18, boxRect.width * 0.06));
     const chevronY = boxRect.top + boxRect.height / 2;
 
     const hitCenter = doc.elementFromPoint(centerX, centerY);
     if (hitCenter) {
       simulateRealClick(hitCenter, centerX, centerY);
-      await sleep(140);
+      await sleep(220);
     }
 
     const findSearchInput = () => {
@@ -1091,7 +1103,7 @@
       const hitChev = doc.elementFromPoint(chevronX, chevronY);
       if (hitChev) {
         simulateRealClick(hitChev, chevronX, chevronY);
-        await sleep(180);
+        await sleep(280);
       }
       flyoutSearchInput = findSearchInput();
     }
@@ -1166,7 +1178,7 @@
   // ============================================================================
   // 4. AUDITORIA RÁPIDA PÓS-PREENCHIMENTO (VALIDAÇÃO DOS 13 CAMPOS NA TELA)
   // ============================================================================
-  function readClassicDropdownValue(doc, labelCandidates) {
+  function readClassicDropdownValue(doc, labelCandidates, knownOptionPool = []) {
     const labelNorms = (labelCandidates || []).map(normalizeText);
     const cleanVal = (raw) => {
       const s = String(raw || '').replace(/\s+/g, ' ').trim();
@@ -1248,7 +1260,27 @@
       labelCandidates,
       '.appmagic-dropdownLabelText, .appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"][aria-haspopup], select'
     );
-    return extractText(fallbackEl);
+    const fbDirect = extractText(fallbackEl);
+    if (fbDirect) return fbDirect;
+
+    // Fallback final: procura nos dropdowns visíveis do formulário (mesmo em Shadow DOM) um valor pertencente ao domínio deste campo
+    if (Array.isArray(knownOptionPool) && knownOptionPool.length > 0) {
+      const poolNorms = knownOptionPool.map(normalizeText);
+      const deepEls = queryAllDeep(doc);
+      for (const el of deepEls) {
+        if (!el || (el.children && el.children.length > 3)) continue;
+        if (!isElementVisibleOnScreen(doc, el)) continue;
+        const txt = normalizeText(el.textContent || '');
+        if (!txt) continue;
+        if (poolNorms.some(opt => txt === opt || (opt.length >= 4 && txt.startsWith(opt)))) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 12 && r.top > 0) {
+            return String(el.textContent || '').trim();
+          }
+        }
+      }
+    }
+    return '';
   }
 
   function isColoredChipBackground(bg) {
@@ -1389,17 +1421,17 @@
 
     // 2. CIA
     const expCia = normalizeText(p.cia || 'TAM');
-    const gotCia = normalizeText(readClassicDropdownValue(doc, ['CIA']));
+    const gotCia = normalizeText(readClassicDropdownValue(doc, ['CIA'], ['GOL', 'TAM', 'LATAM', 'AZUL']));
     addCheck('CIA', expCia, gotCia || '(vazio)', gotCia === expCia);
 
     // 3. SERVIÇO
     const expServ = normalizeText(p.servico || 'RESERVADO');
-    const gotServ = normalizeText(readClassicDropdownValue(doc, ['SERVICO', 'SERVIÇO']));
+    const gotServ = normalizeText(readClassicDropdownValue(doc, ['SERVICO', 'SERVIÇO'], ['ECONOMICO', 'RAPIDO', 'URGENTE', 'RESERVADO', 'ESTANDAR', 'VELOZ', 'PROXIMO VOO']));
     addCheck('SERVIÇO', expServ, gotServ || '(vazio)', gotServ === expServ || (expServ.length >= 4 && gotServ.startsWith(expServ)));
 
     // 4. Prefixo CIA
     const expPref = normalizeText(p.prefixoCia || '957');
-    const gotPref = normalizeText(readClassicDropdownValue(doc, ['PREFIXO CIA']));
+    const gotPref = normalizeText(readClassicDropdownValue(doc, ['PREFIXO CIA'], ['127', '957', '577']));
     addCheck('Prefixo CIA', expPref, gotPref || '(vazio)', gotPref === expPref);
 
     // 5. Final AWB Cia
@@ -1464,7 +1496,7 @@
 
     // 12. TIPO
     const expTipo = normalizeText(p.tipo || 'CONS NUMBER');
-    const gotTipo = normalizeText(readClassicDropdownValue(doc, ['TIPO']));
+    const gotTipo = normalizeText(readClassicDropdownValue(doc, ['TIPO'], ['CONS NUMBER', 'TRACKING NUMBER']));
     addCheck('TIPO', expTipo, gotTipo || '(vazio)', gotTipo === expTipo || (expTipo.length >= 4 && gotTipo.startsWith(expTipo)));
 
     // 13. AWB FEDEX
@@ -1606,13 +1638,23 @@
 
         origBoxRectAudit = origBoxRect;
         destBoxRectAudit = destBoxRect;
-        const okOrig = await selectComboBoxByGridRect(doc, origBoxRect, p.origem || 'GRU', plainInputsSet);
+        let okOrig = await selectComboBoxByGridRect(doc, origBoxRect, p.origem || 'GRU', plainInputsSet);
+        await sleep(200);
+        if (!readComboBoxSelectionStatus(doc, origBoxRect, ['ORIGEM']).selected) {
+          await sleep(180);
+          okOrig = await selectComboBoxByGridRect(doc, origBoxRect, p.origem || 'GRU', plainInputsSet);
+          await sleep(200);
+        }
         if (okOrig) filledCount++;
-        await sleep(140);
 
-        const okDest = await selectComboBoxByGridRect(doc, destBoxRect, p.destino || '', plainInputsSet);
+        let okDest = await selectComboBoxByGridRect(doc, destBoxRect, p.destino || '', plainInputsSet);
+        await sleep(200);
+        if (p.destino && !readComboBoxSelectionStatus(doc, destBoxRect, ['DESTINO']).selected) {
+          await sleep(180);
+          okDest = await selectComboBoxByGridRect(doc, destBoxRect, p.destino || '', plainInputsSet);
+          await sleep(200);
+        }
         if (okDest) filledCount++;
-        await sleep(140);
       }
 
       // 13. DATA
@@ -2050,7 +2092,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.14 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.15 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
