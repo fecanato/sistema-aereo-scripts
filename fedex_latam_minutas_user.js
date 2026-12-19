@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Auto-Preenchimento LATAM
 // @namespace    http://tampermonkey.net/
-// @version      13.3
-// @description  Piloto Automático 100% LATAM: Auto-fill + Excel, 1ª Captura automática, Envio após Gemini, 2ª Captura automática da AWB e Modo em Massa na mesma aba (Criar Nova Minuta)
+// @version      13.4
+// @description  Piloto Automático 100% LATAM: Auto-fill + Excel, 1ª Captura automática, Envio após Gemini, 2ª Captura automática da AWB, Fechamento da aba e Abertura em Background no Modo em Massa
 // @match        https://script.google.com/*
 // @match        https://*.googleusercontent.com/*
 // @match        https://*.netlify.app/*
@@ -11,6 +11,7 @@
 // @grant        GM_getValue
 // @grant        GM_deleteValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_openInTab
 // @grant        window.close
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/fecanato/sistema-aereo-scripts/main/fedex_latam_minutas_user.js
@@ -48,7 +49,6 @@
             if (p.has('origem') || p.has('destino') || p.has('destino_bruto')) {
                 const destBruto = (p.get('destino_bruto') || p.get('destino') || '').trim().toUpperCase();
                 const codigos = resolverCodigosPortalLatam(destBruto);
-                const batchMode = p.get('batch') === '1';
                 const payload = {
                     origem: (p.get('origem') || 'GRU').trim().toUpperCase(),
                     destinoBruto: destBruto,
@@ -57,16 +57,10 @@
                     peso: p.get('peso') || '',
                     volume: p.get('volume') || '1',
                     produto: (p.get('produto') || '').trim().toUpperCase(),
-                    batchMode,
                     ts: Date.now()
                 };
                 GM_setValue('latam_autofill_data', payload);
                 GM_setValue('latam_active_session', payload);
-                if (batchMode) {
-                    GM_setValue('latam_batch_session_active', { active: true, ts: Date.now() });
-                } else {
-                    GM_deleteValue('latam_batch_session_active');
-                }
                 return true;
             }
         } catch (e) {}
@@ -96,7 +90,9 @@
     // 1. SISTEMA NETLIFY - Escuta Capturas, Prepara Autofill e Excel
     // =====================================================================
     if (window.location.hostname.includes('netlify.app')) {
-        console.log('[Sistema Aéreo] 🟢 Ponte de Sincronização v13.3 conectada!');
+        console.log('[Sistema Aéreo] 🟢 Ponte de Sincronização v13.4 conectada!');
+        try { document.documentElement.dataset.saLatamBgTab = '1'; } catch (_) {}
+        let abaBgAtual = null;
 
         // Intercepta window.open no próprio sistema para já gravar os dados de preenchimento antes mesmo de abrir a aba da LATAM
         try {
@@ -179,42 +175,34 @@
             });
         });
 
-        window.addEventListener('LatamBatchProximoItem', function(e) {
+        window.addEventListener('LatamAbrirAbaBackground', function(e) {
             const d = e && e.detail;
-            if (!d) return;
-            const destBruto = String(d.destinoBruto || d.destinoIata || '').trim().toUpperCase();
-            const codigos = resolverCodigosPortalLatam(destBruto);
-            const agora = Date.now();
-            const payload = {
-                origem: String(d.origem || 'GRU').trim().toUpperCase(),
-                destinoBruto: destBruto,
-                destinoIata: String(d.destinoIata || codigos.destino).trim().toUpperCase(),
-                recebedorIata: String(d.recebedorIata || codigos.recebedor).trim().toUpperCase(),
-                peso: String(d.peso || ''),
-                volume: String(d.volume || '1'),
-                produto: String(d.produto || '').trim().toUpperCase(),
-                batchMode: true,
-                ts: agora
-            };
-            GM_setValue('latam_batch_session_active', { active: true, ts: agora });
-            GM_setValue('latam_autofill_data', payload);
-            GM_setValue('latam_active_session', payload);
-            GM_setValue('sa_latam_batch_next', {
-                ...payload,
-                url: String(d.url || '').trim(),
-                nonce: agora + Math.random()
-            });
-            console.log('[Sistema Aéreo] ⚡ Próximo item LATAM em massa enviado para a mesma aba:', destBruto);
+            const url = d && String(d.url || '').trim();
+            if (!url) return;
+            try {
+                if (abaBgAtual && !abaBgAtual.closed) abaBgAtual.close();
+            } catch (_) {}
+            salvarPayloadAutofillDaQuery(url);
+            try {
+                abaBgAtual = GM_openInTab(url, { active: false, insert: true, setParent: true });
+                console.log('[Sistema Aéreo] ⚡ Aba LATAM aberta em segundo plano (foco mantido no Gestão de Minutas).');
+            } catch (err) {
+                console.warn('[Sistema Aéreo] Falha ao abrir aba em segundo plano, tentando fallback:', err);
+                try { window.open(url, '_blank'); } catch (_) {}
+            }
         });
 
         window.addEventListener('LatamBatchFecharAba', function() {
-            GM_deleteValue('latam_batch_session_active');
+            try {
+                if (abaBgAtual && !abaBgAtual.closed) abaBgAtual.close();
+            } catch (_) {}
+            abaBgAtual = null;
             GM_deleteValue('latam_autofill_data');
             GM_deleteValue('latam_pending_excel');
             GM_setValue('sa_latam_batch_close_tab', {
                 ts: Date.now() + Math.random()
             });
-            console.log('[Sistema Aéreo] 🔚 Sinal de fechamento da aba LATAM (fim da fila) enviado.');
+            console.log('[Sistema Aéreo] 🔚 Aba LATAM em segundo plano fechada.');
         });
 
         function NovoEventoValido(obj) {
@@ -231,12 +219,10 @@
 
         const paramsAba = new URLSearchParams(window.location.search || '');
         const sessaoInicialAba = GM_getValue('latam_active_session', null);
-        const isAbaBatch = paramsAba.get('batch') === '1' || Boolean(sessaoInicialAba && sessaoInicialAba.batchMode);
         const destAbaBruto = (paramsAba.get('destino_bruto') || paramsAba.get('destino') || sessaoInicialAba?.destinoBruto || '').trim().toUpperCase();
         const destAbaIata = normIata(destAbaBruto || paramsAba.get('destino') || sessaoInicialAba?.destinoIata || '');
 
         GM_addValueChangeListener('sa_latam_fechar_aba', function(nome, ant, novo) {
-            if (isAbaBatch) return;
             if (!novo || (Date.now() - (novo.ts || 0) > 15000)) return;
             const sinalBruto = String(novo.destinoBruto || '').trim().toUpperCase();
             const sinalIata = normIata(novo.destinoIata || sinalBruto);
@@ -247,49 +233,11 @@
             }, 550);
         });
 
-        let timerWatchdogProximoBatch = null;
-        let nonceAguardandoAck = null;
-
-        GM_addValueChangeListener('sa_latam_batch_ack', function(nome, ant, novo) {
-            if (!novo) return;
-            if (nonceAguardandoAck && novo.nonce === nonceAguardandoAck) {
-                if (timerWatchdogProximoBatch) {
-                    clearTimeout(timerWatchdogProximoBatch);
-                    timerWatchdogProximoBatch = null;
-                }
-                nonceAguardandoAck = null;
-            }
-        });
-
-        GM_addValueChangeListener('sa_latam_batch_next', function(nome, ant, novo) {
-            if (!isAbaBatch) return;
-            if (!novo || (Date.now() - (novo.ts || 0) > 60000)) return;
-            if (timerWatchdogProximoBatch) {
-                clearTimeout(timerWatchdogProximoBatch);
-                timerWatchdogProximoBatch = null;
-            }
-            nonceAguardandoAck = novo.nonce || novo.ts;
-            const urlFallback = String(novo.url || '').trim();
-            if (!urlFallback) return;
-            // Se o iframe interno ficou em branco ou não respondeu em 5s, recarrega a MESMA aba já com a nova URL
-            timerWatchdogProximoBatch = setTimeout(() => {
-                if (nonceAguardandoAck === (novo.nonce || novo.ts)) {
-                    console.warn('[Sistema Aéreo] ⚠️ Iframe LATAM não respondeu após Criar Nova Minuta — recuperando na mesma aba...');
-                    try { window.location.replace(urlFallback); } catch (_) { window.location.href = urlFallback; }
-                }
-            }, 5000);
-        });
-
         GM_addValueChangeListener('sa_latam_batch_close_tab', function(nome, ant, novo) {
-            if (!isAbaBatch) return;
             if (!novo || (Date.now() - (novo.ts || 0) > 15000)) return;
-            if (timerWatchdogProximoBatch) {
-                clearTimeout(timerWatchdogProximoBatch);
-                timerWatchdogProximoBatch = null;
-            }
             setTimeout(() => {
                 try { window.close(); } catch (_) {}
-            }, 400);
+            }, 350);
         });
         return;
     }
@@ -518,95 +466,6 @@
     let autoCapturaFormDisparada = false;
     let autoCapturaAwbDisparada = false;
     let tsModalAwbDetectado = 0;
-    let isLatamBatchSessionLocal = false;
-    let aguardandoFecharModalNovaMinuta = false;
-    let tsUltimoCliqueNovaMinuta = 0;
-    let listenerBatchRegistrado = false;
-
-    function isModoBatchAtivo() {
-        if (isLatamBatchSessionLocal) return true;
-        const sessao = GM_getValue('latam_active_session', null);
-        if (sessao && typeof sessao.batchMode === 'boolean') {
-            if (sessao.batchMode) {
-                isLatamBatchSessionLocal = true;
-                return true;
-            }
-            return false;
-        }
-        const batchFlag = GM_getValue('latam_batch_session_active', null);
-        if (batchFlag && batchFlag.active && (Date.now() - (batchFlag.ts || 0) < 30 * 60 * 1000)) {
-            isLatamBatchSessionLocal = true;
-            return true;
-        }
-        return false;
-    }
-
-    function localizarBotaoCriarNovaMinuta(doc) {
-        if (!doc) return null;
-        const painelEl = doc.getElementById('sa-painel-captura');
-        const candidatos = Array.from(doc.querySelectorAll('button, input[type="button"], input[type="submit"], a.btn')).filter(el => {
-            if (painelEl && painelEl.contains(el)) return false;
-            const txt = (el.innerText || el.value || '').trim().toUpperCase();
-            return txt.includes('CRIAR NOVA MINUTA') || txt === 'NOVA MINUTA';
-        });
-        const visivelNoModal = candidatos.find(b => b && b.isConnected && b.offsetParent !== null && b.closest('.modal, .modal-content'));
-        if (visivelNoModal) return visivelNoModal;
-        return candidatos.find(b => b && b.isConnected && b.offsetParent !== null) || candidatos[0] || null;
-    }
-
-    function clicarBotaoCriarNovaMinuta(doc) {
-        const btn = localizarBotaoCriarNovaMinuta(doc);
-        if (!btn) return false;
-        try {
-            btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            btn.focus({ preventScroll: true });
-        } catch (_) {}
-        try {
-            btn.click();
-            tsUltimoCliqueNovaMinuta = Date.now();
-            return true;
-        } catch (err) {
-            console.warn('[Sistema Aéreo] Falha ao clicar em Criar Nova Minuta:', err);
-            return false;
-        }
-    }
-
-    function resetarEstadoParaNovaMinutaBatch(doc) {
-        capturandoAgora = false;
-        aguardandoValidacaoForm = false;
-        envioFormAutoDisparado = false;
-        aguardandoValidacaoAwb = false;
-        fechamentoAbaDisparado = false;
-        excelJaInjetadoNestaAba = false;
-        excelInjetadoTs = 0;
-        autoCapturaFormDisparada = false;
-        autoCapturaAwbDisparada = false;
-        tsModalAwbDetectado = 0;
-        inicioPreenchimento = null;
-        concluidoDefinitivo = false;
-
-        if (doc) {
-            try {
-                if (doc.body && doc.body.dataset) delete doc.body.dataset.saExcelInjetado;
-                const inputsFile = doc.querySelectorAll('input[type="file"]');
-                inputsFile.forEach(inp => {
-                    if (inp.dataset) delete inp.dataset.saExcelInjetado;
-                    try { inp.value = ''; } catch (_) {}
-                });
-            } catch (_) {}
-        }
-
-        if (btnFormRef) {
-            btnFormRef.textContent = '1. Capturar Formulário';
-            btnFormRef.style.background = '#7c3aed';
-            btnFormRef.style.border = 'none';
-        }
-        if (btnAwbRef) {
-            btnAwbRef.textContent = '2. Capturar AWB';
-            btnAwbRef.style.background = '#059669';
-            btnAwbRef.style.border = 'none';
-        }
-    }
 
     function isAutopilotAtivo() {
         return GM_getValue('latam_autopilot_enabled', true) !== false;
@@ -717,20 +576,6 @@
                 aguardandoValidacaoAwb = false;
                 fechamentoAbaDisparado = true;
 
-                if (isModoBatchAtivo()) {
-                    aguardandoFecharModalNovaMinuta = true;
-                    if (ultimoSetHudStatus) ultimoSetHudStatus('✅ AWB validada! Clicando em Criar Nova Minuta...', '#4ade80');
-                    mostrarToastFlutuante(doc, '✅ AWB validada! Abrindo nova minuta na mesma aba...', '#10b981');
-
-                    setTimeout(() => {
-                        const clicou = clicarBotaoCriarNovaMinuta(doc);
-                        if (!clicou) {
-                            setTimeout(() => clicarBotaoCriarNovaMinuta(doc), 500);
-                        }
-                    }, 280);
-                    return;
-                }
-
                 if (ultimoSetHudStatus) ultimoSetHudStatus('✅ AWB validada pelo Gemini! Fechando aba...', '#4ade80');
                 mostrarToastFlutuante(doc, '✅ AWB validada pelo Gemini! Fechando aba...', '#10b981');
 
@@ -754,61 +599,6 @@
             }
         });
 
-        if (!listenerBatchRegistrado) {
-            listenerBatchRegistrado = true;
-
-            GM_addValueChangeListener('sa_latam_batch_next', function(nome, ant, novo) {
-                if (!novo || (Date.now() - (novo.ts || 0) > 60000)) return;
-                isLatamBatchSessionLocal = true;
-                const doc = ultimoDocPainel;
-                if (!doc || !doc.body || !doc.body.isConnected || !doc.getElementById('sel-Origem')) return;
-
-                // Confirma ao pai (script.google.com) que o iframe está vivo e pronto para preencher sem precisar recarregar
-                GM_setValue('sa_latam_batch_ack', {
-                    nonce: novo.nonce || novo.ts,
-                    ts: Date.now()
-                });
-
-                const modalAindaAberto = Boolean(modalConfirmacaoAwbVisivel(doc));
-                if (modalAindaAberto) {
-                    aguardandoFecharModalNovaMinuta = true;
-                    clicarBotaoCriarNovaMinuta(doc);
-                } else {
-                    aguardandoFecharModalNovaMinuta = false;
-                    // Limpa silenciosamente eventuais linhas residuais de Documento Internacional sem recarregar o iframe
-                    try {
-                        const linhasAntigas = obterLinhasDocInternacionalDom(doc);
-                        linhasAntigas.forEach(linha => {
-                            const btnDel = linha.querySelector('button, .btn-danger, [onclick*="remover"], [onclick*="excluir"], [onclick*="remove"], [onclick*="delete"]');
-                            if (btnDel) btnDel.click();
-                            else linha.remove();
-                        });
-                    } catch (_) {}
-                }
-
-                resetarEstadoParaNovaMinutaBatch(doc);
-                const titleEl = doc.getElementById('sa-latam-hud-title');
-                const destLabel = novo.destinoBruto || novo.destinoIata || 'XX';
-                if (titleEl) titleEl.textContent = `📸 Capturas LATAM • ${destLabel}`;
-                if (ultimoSetHudStatus) ultimoSetHudStatus(`⚡ Próxima minuta da fila: ${destLabel}...`, '#38bdf8');
-                mostrarToastFlutuante(doc, `⚡ Iniciando próxima minuta: ${destLabel}`, '#8b5cf6');
-            });
-
-            GM_addValueChangeListener('sa_latam_batch_close_tab', function(nome, ant, novo) {
-                if (!novo || (Date.now() - (novo.ts || 0) > 15000)) return;
-                if (!isModoBatchAtivo()) return;
-                isLatamBatchSessionLocal = false;
-                aguardandoFecharModalNovaMinuta = false;
-                if (ultimoSetHudStatus) ultimoSetHudStatus('✅ Fila LATAM finalizada! Fechando aba...', '#4ade80');
-                const doc = ultimoDocPainel;
-                if (doc && doc.body && doc.body.isConnected) {
-                    mostrarToastFlutuante(doc, '✅ Fila LATAM finalizada! Fechando aba...', '#10b981');
-                }
-                setTimeout(() => {
-                    try { window.close(); } catch (_) {}
-                }, 450);
-            });
-        }
     }
 
     function injetarPainel(doc) {
@@ -1144,25 +934,6 @@
         const { doc, win } = ctx;
 
         injetarPainel(doc);
-
-        // Enquanto o modal da AWB anterior estiver fechando após clicar em "Criar Nova Minuta", aguarda antes de preencher/anexar a próxima
-        if (aguardandoFecharModalNovaMinuta) {
-            const modalAindaVisivel = modalConfirmacaoAwbVisivel(doc);
-            if (modalAindaVisivel) {
-                if (Date.now() - tsUltimoCliqueNovaMinuta > 1600) {
-                    clicarBotaoCriarNovaMinuta(doc);
-                }
-                return;
-            }
-            aguardandoFecharModalNovaMinuta = false;
-            resetarEstadoParaNovaMinutaBatch(doc);
-            const dadosProx = GM_getValue('latam_autofill_data', null);
-            const titleEl = doc.getElementById('sa-latam-hud-title');
-            if (titleEl && dadosProx && (dadosProx.destinoBruto || dadosProx.destinoIata)) {
-                titleEl.textContent = `📸 Capturas LATAM • ${dadosProx.destinoBruto || dadosProx.destinoIata}`;
-            }
-        }
-
         injetarExcelInternacional(doc, win);
         removerLinhasDuplicadasDocInternacional(doc);
 
