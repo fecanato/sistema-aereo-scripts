@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.16
+// @version      13.17
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps, executa auditoria imediata e roda o modo em massa em segundo plano.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -1020,75 +1020,206 @@
   async function selectClassicDropdown(doc, labelCandidates, targetValue, fallbackCurrentTexts = []) {
     if (!targetValue) return false;
     const targetNorm = normalizeText(targetValue);
+    const win = doc.defaultView || window;
+    const KbEv = win.KeyboardEvent || KeyboardEvent;
 
-    let triggerEl = findControlBelowLabel(
-      doc,
-      labelCandidates,
-      '.appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"][aria-haspopup], select'
-    );
+    const isValMatched = (rawTxt) => {
+      const n = normalizeText(rawTxt || '');
+      return Boolean(n) && (n === targetNorm || (targetNorm.length >= 4 && n.startsWith(targetNorm)));
+    };
 
-    if (!triggerEl) {
-      const lRect = findLabelRect(doc, labelCandidates);
-      if (lRect) {
-        const probeX = lRect.left + Math.min(Math.max(lRect.width / 2, 45), 90);
-        const probeY = lRect.bottom + 24;
-        const hit = doc.elementFromPoint(probeX, probeY);
-        if (hit) {
-          triggerEl = hit.closest('.appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"]') || hit;
-        }
-      }
-    }
-
-    if (!triggerEl && fallbackCurrentTexts.length > 0) {
-      const fbNorms = fallbackCurrentTexts.map(normalizeText);
-      const candidates = Array.from(doc.querySelectorAll('.appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="button"], div, span'));
-      for (const c of candidates) {
-        if (c.children.length > 3) continue;
-        const t = normalizeText(c.textContent || '');
-        if (fbNorms.includes(t)) {
-          const r = c.getBoundingClientRect();
-          if (r.width >= 30 && r.height >= 15 && r.top > 0) {
-            triggerEl = c;
-            break;
+    const locateTrigger = () => {
+      let el = findControlBelowLabel(
+        doc,
+        labelCandidates,
+        '.appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"][aria-haspopup], select'
+      );
+      if (!el) {
+        const lRect = findLabelRect(doc, labelCandidates);
+        if (lRect) {
+          const probeX = lRect.left + Math.min(Math.max(lRect.width / 2, 45), 90);
+          const probeY = lRect.bottom + 24;
+          const hit = doc.elementFromPoint(probeX, probeY);
+          if (hit) {
+            el = hit.closest('.appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"], select') || hit;
           }
         }
       }
-    }
+      if (!el && fallbackCurrentTexts.length > 0) {
+        const fbNorms = fallbackCurrentTexts.map(normalizeText);
+        const candidates = Array.from(doc.querySelectorAll('.appmagic-dropdownLabel, .appmagic-dropdown, [role="listbox"], [role="button"], div, span'));
+        for (const c of candidates) {
+          if (c.children.length > 3) continue;
+          const t = normalizeText(c.textContent || '');
+          if (fbNorms.includes(t)) {
+            const r = c.getBoundingClientRect();
+            if (r.width >= 30 && r.height >= 15 && r.top > 0) {
+              el = c;
+              break;
+            }
+          }
+        }
+      }
+      return el;
+    };
 
+    const readCurrentDropdownNorm = (triggerEl) => {
+      if (typeof readClassicDropdownValue === 'function') {
+        const viaReader = readClassicDropdownValue(doc, labelCandidates, fallbackCurrentTexts);
+        if (viaReader) return normalizeText(viaReader);
+      }
+      if (!triggerEl) return '';
+      if (triggerEl.tagName === 'SELECT') {
+        const selOpt = triggerEl.options && triggerEl.options[triggerEl.selectedIndex];
+        return normalizeText(selOpt ? selOpt.textContent : triggerEl.value);
+      }
+      const lblNode = triggerEl.querySelector?.('.appmagic-dropdownLabelText, .appmagic-dropdownLabel');
+      return normalizeText((lblNode ? lblNode.textContent : triggerEl.textContent) || '');
+    };
+
+    let triggerEl = locateTrigger();
     if (!triggerEl) return false;
     const ddMapKey = (labelCandidates || []).map(normalizeText).join('|');
     if (ddMapKey) lastMatchedDropdownElByKey.set(ddMapKey, triggerEl);
 
-    const currentTxt = normalizeText(triggerEl.textContent || '');
-    if (currentTxt === targetNorm) return true;
+    if (isValMatched(readCurrentDropdownNorm(triggerEl))) return true;
 
-    const innerLabel = triggerEl.querySelector?.('.appmagic-dropdownLabel') || triggerEl.closest?.('.appmagic-dropdownLabel') || triggerEl;
-    const outerDrop = triggerEl.closest?.('.appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"]') || triggerEl;
-    simulateRealClick(innerLabel);
-    if (outerDrop && outerDrop !== innerLabel) simulateRealClick(outerDrop);
-    await sleep(240);
-
-    const optionSelectors = '.appmagic-dropdownListItem, .appmagic-dropdownFlyout li, .appmagic-dropdownFlyout div, [role="option"], [role="listitem"], .powerapps-flyout div, li';
-    let options = Array.from(doc.querySelectorAll(optionSelectors));
-    if (options.length === 0) {
-      options = Array.from(doc.querySelectorAll('div, span, li'));
-    }
-
-    const triggerRect = triggerEl.getBoundingClientRect();
-    for (const opt of options) {
-      if (opt === triggerEl || opt === innerLabel || opt.children.length > 2) continue;
-      const r = opt.getBoundingClientRect();
-      if (r.width < 6 || r.height < 8 || r.top <= 0) continue;
-      if (Math.abs(r.top - triggerRect.top) < 4 && Math.abs(r.left - triggerRect.left) < 4) continue;
-
-      const txt = normalizeText(opt.textContent || '');
-      if (txt === targetNorm || (targetNorm.length >= 4 && txt.startsWith(targetNorm))) {
-        simulateRealClick(opt);
-        await sleep(180);
-        return true;
+    // Suporte direto a <select> nativo, caso exista
+    if (triggerEl.tagName === 'SELECT') {
+      const opt = Array.from(triggerEl.options || []).find(o => isValMatched(o.textContent) || isValMatched(o.value));
+      if (opt) {
+        triggerEl.value = opt.value;
+        triggerEl.dispatchEvent(new (win.Event || Event)('input', { bubbles: true }));
+        triggerEl.dispatchEvent(new (win.Event || Event)('change', { bubbles: true }));
+        await sleep(160);
+        return isValMatched(readCurrentDropdownNorm(triggerEl));
       }
     }
-    return false;
+
+    // Se algum input (ex.: VALOR TOTAL) ainda estiver focado, faz blur antes de abrir o dropdown
+    try {
+      if (doc.activeElement && (doc.activeElement.tagName === 'INPUT' || doc.activeElement.tagName === 'TEXTAREA')) {
+        doc.activeElement.blur();
+        await sleep(80);
+      }
+    } catch (e) {}
+
+    const findMatchingFlyoutOption = (outerDrop, innerLabel) => {
+      const optionSelectors = '.appmagic-dropdownListItem, .appmagic-dropdownFlyout li, .appmagic-dropdownFlyout div, [role="option"], [role="listitem"], .powerapps-flyout div, li';
+      const searchDocs = [doc];
+      try {
+        if (window.document && window.document !== doc) searchDocs.push(window.document);
+      } catch (e) {}
+
+      for (const sDoc of searchDocs) {
+        let options = Array.from(sDoc.querySelectorAll(optionSelectors));
+        if (options.length === 0) {
+          options = Array.from(sDoc.querySelectorAll('div, span, li'));
+        }
+        // Prioriza itens dentro de flyout/listbox aberto, evitando o próprio botão/trigger (outerDrop)
+        const ranked = [];
+        for (const opt of options) {
+          if (opt === triggerEl || opt === innerLabel || opt === outerDrop) continue;
+          if (outerDrop && outerDrop.contains && outerDrop.contains(opt)) continue;
+          if (opt.children.length > 2) continue;
+          const r = opt.getBoundingClientRect();
+          if (r.width < 6 || r.height < 8 || r.top < 0) continue;
+          const txt = normalizeText(opt.textContent || '');
+          if (txt === targetNorm || (targetNorm.length >= 4 && txt.startsWith(targetNorm))) {
+            const isFlyout = Boolean(opt.closest?.('.appmagic-dropdownFlyout, .powerapps-flyout, [role="listbox"], [role="option"]'));
+            ranked.push({ opt, score: (isFlyout ? 0 : 10) + (txt === targetNorm ? 0 : 2) + opt.children.length });
+          }
+        }
+        if (ranked.length > 0) {
+          ranked.sort((a, b) => a.score - b.score);
+          return ranked[0].opt;
+        }
+      }
+      return null;
+    };
+
+    const waitAndVerifySelected = async (maxWaitMs = 560) => {
+      const started = Date.now();
+      while (Date.now() - started < maxWaitMs) {
+        const curTrigger = locateTrigger() || triggerEl;
+        if (curTrigger && ddMapKey) lastMatchedDropdownElByKey.set(ddMapKey, curTrigger);
+        if (isValMatched(readCurrentDropdownNorm(curTrigger))) return true;
+        await sleep(80);
+      }
+      return false;
+    };
+
+    // Até 4 tentativas com estratégias distintas (sempre clique ÚNICO para nunca abrir e fechar no mesmo ciclo)
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      triggerEl = locateTrigger() || triggerEl;
+      if (!triggerEl) return false;
+      if (ddMapKey) lastMatchedDropdownElByKey.set(ddMapKey, triggerEl);
+      if (isValMatched(readCurrentDropdownNorm(triggerEl))) return true;
+
+      const outerDrop = triggerEl.closest?.('.appmagic-dropdown, [role="listbox"], [role="combobox"], [role="button"]') || triggerEl;
+      const innerLabel = outerDrop.querySelector?.('.appmagic-dropdownLabel') || triggerEl.closest?.('.appmagic-dropdownLabel') || triggerEl;
+      const arrowEl = outerDrop.querySelector?.('.appmagic-dropdownLabelArrow, .appmagic-dropdown-arrow, svg');
+
+      if (attempt > 1) {
+        try {
+          (doc.activeElement || outerDrop).dispatchEvent(new KbEv('keydown', { bubbles: true, key: 'Escape', keyCode: 27, which: 27 }));
+        } catch (e) {}
+        await sleep(140);
+      }
+
+      if (attempt === 1) {
+        // Tentativa 1: clique único no label interno (ou container)
+        simulateRealClick(innerLabel || outerDrop);
+      } else if (attempt === 2) {
+        // Tentativa 2: clique único na seta/chevron ou borda direita do dropdown
+        if (arrowEl) {
+          simulateRealClick(arrowEl);
+        } else {
+          const r = outerDrop.getBoundingClientRect();
+          simulateRealClick(outerDrop, r.right - Math.min(18, r.width * 0.15), r.top + r.height / 2);
+        }
+      } else if (attempt === 3) {
+        // Tentativa 3: foco + clique único no container externo
+        try { outerDrop.focus(); } catch (e) {}
+        await sleep(80);
+        simulateRealClick(outerDrop);
+      } else {
+        // Tentativa 4: teclado (Space/Enter para abrir + fallback ArrowDown/ArrowUp)
+        try { outerDrop.focus(); } catch (e) {}
+        await sleep(80);
+        try {
+          outerDrop.dispatchEvent(new KbEv('keydown', { bubbles: true, key: ' ', code: 'Space', keyCode: 32, which: 32 }));
+          outerDrop.dispatchEvent(new KbEv('keyup', { bubbles: true, key: ' ', code: 'Space', keyCode: 32, which: 32 }));
+        } catch (e) {}
+      }
+
+      // Aguarda ativamente (polling até 800ms) o flyout renderizar (crucial em abas em background)
+      let matchedOpt = null;
+      const pollStart = Date.now();
+      while (Date.now() - pollStart < 800) {
+        await sleep(80);
+        matchedOpt = findMatchingFlyoutOption(outerDrop, innerLabel);
+        if (matchedOpt) break;
+      }
+
+      if (matchedOpt) {
+        simulateRealClick(matchedOpt);
+        if (await waitAndVerifySelected(640)) return true;
+      } else if (attempt === 4) {
+        // Último recurso por teclado: tenta alternar com ArrowDown/ArrowUp + Enter se for dropdown binário (ex.: CONS NUMBER <-> TRACKING NUMBER)
+        for (const dirKey of ['ArrowDown', 'ArrowUp']) {
+          const kc = dirKey === 'ArrowDown' ? 40 : 38;
+          try {
+            outerDrop.focus();
+            outerDrop.dispatchEvent(new KbEv('keydown', { bubbles: true, key: dirKey, keyCode: kc, which: kc }));
+            outerDrop.dispatchEvent(new KbEv('keydown', { bubbles: true, key: 'Enter', keyCode: 13, which: 13 }));
+          } catch (e) {}
+          if (await waitAndVerifySelected(400)) return true;
+        }
+      }
+    }
+
+    return isValMatched(readCurrentDropdownNorm(locateTrigger() || triggerEl));
   }
 
   // ============================================================================
@@ -1734,7 +1865,33 @@
       // Auditoria rápida pós-preenchimento direto nos controles renderizados na tela
       updateHudStatus('🔎 Auditando os 13 campos preenchidos...', '#38bdf8');
       await sleep(240);
-      const auditRes = auditPowerAppsFormValues(doc, p, origBoxRectAudit, destBoxRectAudit);
+      let auditRes = auditPowerAppsFormValues(doc, p, origBoxRectAudit, destBoxRectAudit);
+      if (!auditRes.validated && Array.isArray(auditRes.checks)) {
+        // Autocorreção automática de dropdowns clássicos (ex.: TIPO: CONS NUMBER <-> TRACKING NUMBER) antes de falhar
+        const failedLabels = new Set(auditRes.checks.filter(c => !c.ok).map(c => normalizeText(c.label)));
+        let retriedAny = false;
+        if (failedLabels.has('TIPO')) {
+          updateHudStatus('🔄 Corrigindo campo TIPO automaticamente...', '#f59e0b');
+          await selectClassicDropdown(doc, ['TIPO'], p.tipo || 'CONS NUMBER', ['TRACKING NUMBER', 'CONS NUMBER']);
+          retriedAny = true;
+        }
+        if (failedLabels.has('CIA')) {
+          await selectClassicDropdown(doc, ['CIA'], p.cia || 'TAM', ['GOL', 'TAM', 'LATAM', 'AZUL']);
+          retriedAny = true;
+        }
+        if (failedLabels.has('SERVICO')) {
+          await selectClassicDropdown(doc, ['SERVICO', 'SERVIÇO'], p.servico || 'RESERVADO', ['ECONOMICO', 'RAPIDO', 'URGENTE', 'RESERVADO', 'ESTANDAR', 'VELOZ']);
+          retriedAny = true;
+        }
+        if (failedLabels.has('PREFIXO CIA')) {
+          await selectClassicDropdown(doc, ['PREFIXO CIA'], p.prefixoCia || '957', ['127', '957', '577']);
+          retriedAny = true;
+        }
+        if (retriedAny) {
+          await sleep(280);
+          auditRes = auditPowerAppsFormValues(doc, p, origBoxRectAudit, destBoxRectAudit);
+        }
+      }
       if (auditRes.validated) {
         setSaveButtonLock(doc, false);
         updateHudAudit({ ...auditRes, autoSaving: true });
@@ -2158,7 +2315,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.16 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.17 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
