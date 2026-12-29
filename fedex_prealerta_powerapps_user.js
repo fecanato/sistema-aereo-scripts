@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Automação de Pré-Alerta
 // @namespace    https://fedex.aereo.controle.operacional
-// @version      13.17
+// @version      13.18
 // @description  Abre 'Cadastrar AWB' automaticamente, preenche os 13 campos do Pré-Alerta no Power Apps, executa auditoria imediata e roda o modo em massa em segundo plano.
 // @author       Controle Operacional Aéreo FedEx
 // @match        *://apps.powerapps.com/*
@@ -580,14 +580,6 @@
   }
 
   function findControlBelowLabel(doc, labelCandidates, selector) {
-    // 0) Tenta primeiro o elemento exato que acabou de ser manipulado por selectClassicDropdown
-    const ddMapKey = (labelCandidates || []).map(normalizeText).join('|');
-    const knownEl = ddMapKey ? lastMatchedDropdownElByKey.get(ddMapKey) : null;
-    if (knownEl && doc.contains(knownEl)) {
-      const knownVal = extractText(knownEl);
-      if (knownVal) return knownVal;
-    }
-
     const lRect = findLabelRect(doc, labelCandidates);
     if (!lRect) return null;
     const controls = Array.from(doc.querySelectorAll(selector));
@@ -2315,7 +2307,7 @@
 
     hud.innerHTML = `
       <div style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.17 • ${p.blockLabel || p.destino}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;">⚡ Pré-Alerta FedEx v13.18 • ${p.blockLabel || p.destino}</span>
         <button id="fedex-pa-hud-close" style="background:none;border:none;color:#e2e8f0;cursor:pointer;font-weight:bold;font-size:13px;">✕</button>
       </div>
       <div style="padding:10px 12px;">
