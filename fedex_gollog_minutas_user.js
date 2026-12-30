@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sistema Aéreo - Painel Inteligente GOLLOG
 // @namespace    https://fedex.aereo.gestao.minutas
-// @version      13.4
+// @version      13.5
 // @description  Copiloto GOLLOG semiautomático: marca Categoria/DVS/Remessa sozinho, seleciona Retirada GOLLOG e Embalagem Saco automaticamente e fecha a aba após validação Gemini.
 // @author       Sistema Aéreo FedEx
 // @match        https://servicos.gollog.com.br/*
@@ -27,7 +27,7 @@
   // 1. PONTE NETLIFY (Gestão de Minutas -> Tampermonkey)
   // =========================================================================
   if (HOST.includes('netlify.app')) {
-    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.4 conectada!');
+    console.log('[Sistema Aéreo] 🟢 Ponte GOLLOG v13.5 conectada!');
 
     let lastSyncedTs = 0;
 
@@ -99,6 +99,27 @@
     const n = parseFloat(clean);
     if (!Number.isFinite(n)) return String(valStr || '0,00');
     return n.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  const GOLLOG_MAX_PESO_KG = 30;
+
+  function parsePesoKg(val) {
+    const raw = String(val ?? '').trim().replace(/[^\d.,]/g, '');
+    if (!raw) return 0;
+    if (raw.includes(',')) {
+      const n = parseFloat(raw.replace(/\./g, '').replace(',', '.'));
+      return Number.isFinite(n) ? n : 0;
+    }
+    const n = parseFloat(raw);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function getPesoGollogInfo(payload) {
+    const realStr = String((payload && payload.pesoFormatado) || '0,000').trim();
+    const realNum = parsePesoKg(realStr);
+    const capped = realNum > GOLLOG_MAX_PESO_KG;
+    const effectiveStr = capped ? '30,000' : realStr;
+    return { realStr, realNum, effectiveStr, capped };
   }
 
   function escHtml(str) {
@@ -437,6 +458,7 @@
       }
 
       // Passo 3: preencher campos da remessa e clicar em Adicionar item à lista (se ainda não adicionada)
+      const pesoInfo = getPesoGollogInfo(p);
       const txtAtual = getPageTextNormalized();
       const jaAdicionada = txtAtual.includes('EDITAR VOLUME(S)') || txtAtual.includes('ADICIONADO(S) A LISTA');
       if (!jaAdicionada) {
@@ -444,7 +466,7 @@
         if (inpQtd) {
           setNativeInputValue(inpQtd, p.volumes);
           const inpPeso = findInputByLabel(['PESO TOTAL']);
-          if (inpPeso) setNativeInputValue(inpPeso, p.pesoFormatado);
+          if (inpPeso) setNativeInputValue(inpPeso, pesoInfo.effectiveStr);
           const inpLarg = findInputByLabel(['LARGURA']);
           if (inpLarg) setNativeInputValue(inpLarg, p.largura || '32');
           const inpComp = findInputByLabel(['COMPRIMENTO']);
@@ -461,7 +483,10 @@
         }
       }
 
-      setFeedback(`✓ DVS + Remessa (${p.volumes} vol • ${p.pesoFormatado} kg) prontos! Selecione o produto.`, '#4ade80');
+      const pesoDescAuto = pesoInfo.capped
+        ? `${pesoInfo.effectiveStr} kg (limite 30kg • real ${pesoInfo.realStr} kg)`
+        : `${pesoInfo.effectiveStr} kg`;
+      setFeedback(`✓ DVS + Remessa (${p.volumes} vol • ${pesoDescAuto}) prontos! Selecione o produto.`, '#4ade80');
       setTimeout(rolarParaProdutosGollog, 180);
     } finally {
       isFilling = false;
@@ -1204,13 +1229,14 @@
     isFilling = true;
     try {
       const p = currentPayload;
+      const pesoInfo = getPesoGollogInfo(p);
       let ok = 0;
 
       const inpQtd = findInputByLabel(['QUANTIDADE']);
       if (inpQtd && setNativeInputValue(inpQtd, p.volumes)) ok++;
 
       const inpPeso = findInputByLabel(['PESO TOTAL']);
-      if (inpPeso && setNativeInputValue(inpPeso, p.pesoFormatado)) ok++;
+      if (inpPeso && setNativeInputValue(inpPeso, pesoInfo.effectiveStr)) ok++;
 
       const inpLarg = findInputByLabel(['LARGURA']);
       if (inpLarg && setNativeInputValue(inpLarg, p.largura || '32')) ok++;
@@ -1228,9 +1254,12 @@
         await sleep(450);
       }
 
+      const pesoDescMan = pesoInfo.capped
+        ? `${pesoInfo.effectiveStr} kg (limite 30kg • real ${pesoInfo.realStr} kg)`
+        : `${pesoInfo.effectiveStr} kg`;
       setFeedback(
         ok > 0
-          ? `✓ Remessa preenchida (${p.volumes} vol • ${p.pesoFormatado} kg)!`
+          ? `✓ Remessa preenchida (${p.volumes} vol • ${pesoDescMan})!`
           : '⚠️ Campos da remessa não encontrados.',
         ok > 0 ? '#4ade80' : '#fbbf24'
       );
@@ -1449,7 +1478,8 @@
     if (!currentPayload) return { okCount: 0, total: 0, checks: [] };
     const p = currentPayload;
     const txt = getPageTextNormalized();
-    const pesoNorm = norm(p.pesoFormatado);
+    const pesoInfo = getPesoGollogInfo(p);
+    const pesoNorm = norm(pesoInfo.effectiveStr);
     const valBrl = formatBRL(p.seguro.valorDeclarado);
     const valDigits = onlyDigits(valBrl);
     const txtNoSpaces = txt.replace(/\s+/g, '');
@@ -1458,7 +1488,7 @@
       { label: 'Origem', expected: `(${p.origemIata})`, pass: txt.includes(`(${norm(p.origemIata)})`) || txt.includes(norm(p.origemIata)) },
       { label: 'Destino', expected: `(${p.destinoIata})`, pass: txt.includes(`(${norm(p.destinoIata)})`) },
       { label: 'Volumes', expected: p.volumes, pass: new RegExp(`VOLUMES\\s*${onlyDigits(p.volumes)}\\b`).test(txt) },
-      { label: 'Peso Total', expected: `${p.pesoFormatado} kg`, pass: txt.includes(pesoNorm) },
+      { label: 'Peso Total', expected: pesoInfo.capped ? `${pesoInfo.effectiveStr} kg (real ${pesoInfo.realStr})` : `${pesoInfo.effectiveStr} kg`, pass: txt.includes(pesoNorm) },
       { label: 'Produto', expected: `GOLLOG ${p.produtoGol}`, pass: txt.includes(norm(p.produtoGol)) },
       { label: 'Conteúdo', expected: p.categoria || 'DVS', pass: txt.includes(norm(p.categoria || 'DVS')) },
       { label: 'Seguro', expected: 'Seguro próprio', pass: txt.includes('SEGURO PROPRIO') },
@@ -1528,13 +1558,14 @@
     }
 
     const p = currentPayload;
+    const pesoInfoHud = getPesoGollogInfo(p);
 
     // Resumo compacto da minuta (igual ao Pré-Alerta)
     const resumoTopo = `
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;font-size:10.5px;background:#1e293b;padding:7px 9px;border-radius:8px;margin-bottom:8px;">
         <div><span style="color:#94a3b8;">Rota:</span> <b>${escHtml(p.origemIata)} → ${escHtml(p.destinoIata)}</b></div>
         <div><span style="color:#94a3b8;">Prod.:</span> <b style="color:#c084fc;">${escHtml(p.produtoGol)}</b></div>
-        <div><span style="color:#94a3b8;">Vol/Peso:</span> <b>${escHtml(p.volumes)} / ${escHtml(p.pesoFormatado)}kg</b></div>
+        <div><span style="color:#94a3b8;">Vol/Peso:</span> <b>${escHtml(p.volumes)} / ${escHtml(pesoInfoHud.effectiveStr)}kg</b>${pesoInfoHud.capped ? ` <span style="color:#fbbf24;font-size:9.5px;" title="Limite de 30 kg do portal GOLLOG — a IA corrigirá para o peso real no PDF">(real ${escHtml(pesoInfoHud.realStr)}kg)</span>` : ''}</div>
         <div><span style="color:#94a3b8;">Valor:</span> <b>R$ ${escHtml(formatBRL(p.seguro.valorDeclarado))}</b></div>
       </div>
     `;
@@ -1564,8 +1595,8 @@
         case 'PREENCHER_REMESSA':
           cardHtml = renderGuideCard(
             'Passo 2 de 8 • Dados da Remessa',
-            `Preencher ${p.volumes} vol • ${p.pesoFormatado} kg`,
-            `Dimensões padrão <b>${p.largura || 32} × ${p.comprimento || 28} × ${p.altura || 22} cm</b> + clicar em <b>Adicionar Item à Lista</b>.`,
+            `Preencher ${p.volumes} vol • ${pesoInfoHud.effectiveStr} kg${pesoInfoHud.capped ? ` (real ${pesoInfoHud.realStr} kg)` : ''}`,
+            `${pesoInfoHud.capped ? '<span style="color:#fbbf24;">Limite de 30 kg do portal aplicado (a IA corrigirá no PDF).</span><br>' : ''}Dimensões padrão <b>${p.largura || 32} × ${p.comprimento || 28} × ${p.altura || 22} cm</b> + clicar em <b>Adicionar Item à Lista</b>.`,
             'fedex-gol-act-remessa', '⚡ Preencher Remessa e Adicionar', 'action'
           );
           break;
@@ -1808,7 +1839,7 @@
 
     hud.innerHTML = `
       <div id="fedex-gol-header" style="background:linear-gradient(90deg,#4d148c,#6d28d9);padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:move;user-select:none;flex-shrink:0;">
-        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.4 • ${escHtml(titleDestino)}</span>
+        <span style="font-weight:800;font-size:11px;letter-spacing:0.04em;text-transform:uppercase;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">⚡ GOLLOG v13.5 • ${escHtml(titleDestino)}</span>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           <button type="button" id="fedex-gol-min" title="Minimizar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">${isMinimized ? '+' : '—'}</button>
           <button type="button" id="fedex-gol-close" title="Fechar" style="background:rgba(255,255,255,0.16);border:none;color:#fff;cursor:pointer;font-weight:800;font-size:11px;width:22px;height:20px;border-radius:6px;">✕</button>
